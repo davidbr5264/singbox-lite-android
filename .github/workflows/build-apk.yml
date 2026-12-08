@@ -39,11 +39,16 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/SagerNet/sing-box.git /tmp/sing-box
           cd /tmp/sing-box
-          go run ./cmd/internal/build_libbox \
-            -target android \
-            --tags "with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api"
+          VERSION=$(go run ./cmd/internal/read_tag || echo "1.15.0")
           mkdir -p ${{ github.workspace }}/app/libs
-          cp libbox.aar ${{ github.workspace }}/app/libs/libbox.aar
+          gomobile bind -v \
+            -androidapi 26 \
+            -target=android/arm64 \
+            -trimpath \
+            -ldflags="-X github.com/sagernet/sing-box/constant.Version=$VERSION -s -w -buildid=" \
+            -tags="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api" \
+            -o ${{ github.workspace }}/app/libs/libbox.aar \
+            ./experimental/libbox
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
