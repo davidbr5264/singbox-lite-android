@@ -152,6 +152,31 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun cancelNotification(identifier: String, typeID: Int) {}
     override fun checkPlatformShell() {}
 
+    override fun usePlatformAutoRedirect(): Boolean = false
+    override fun createAutoRedirect(
+        options: ByteArray?,
+        handler: AutoRedirectHandler?
+    ): AutoRedirectSession? = null
+
+    override fun usePlatformBridge(): Boolean = false
+    override fun createBridge(options: BridgeOptions?): BridgeSession? = null
+
+    override fun usePlatformShell(): Boolean = false
+    override fun openShellSession(
+        user: PlatformUser?,
+        command: String?,
+        env: StringIterator?,
+        workingDir: String?,
+        rows: Int,
+        cols: Int
+    ): ShellSession? = null
+    override fun lookupUser(userName: String?): PlatformUser? = null
+    override fun lookupSFTPServer(): String = ""
+    override fun readSystemSSHHostKey(): String = ""
+
+    override fun registerMyInterface(name: String?) {}
+    override fun tailscaleHostname(): String = ""
+
     // --- CommandServerHandler ---
 
     override fun serviceStop() {
