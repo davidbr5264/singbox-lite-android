@@ -138,6 +138,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {}
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {}
+    override fun startNeighborMonitor(listener: NeighborUpdateListener) {}
+    override fun closeNeighborMonitor(listener: NeighborUpdateListener) {}
     override fun getInterfaces(): NetworkInterfaceIterator? = null
     override fun underNetworkExtension(): Boolean = false
     override fun includeAllNetworks(): Boolean = false
@@ -148,7 +150,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         appendLog("${notification.title}: ${notification.body}")
     }
     override fun cancelNotification(identifier: String, typeID: Int) {}
-    override fun checkPlatformShell(): Boolean = false
+    override fun checkPlatformShell() {}
 
     // --- CommandServerHandler ---
 
