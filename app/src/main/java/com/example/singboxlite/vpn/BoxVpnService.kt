@@ -109,9 +109,12 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         builder.addDisallowedApplication(packageName)
 
-        val dnsServer = options.dnsServerAddress
-        if (dnsServer.isNotEmpty()) {
-            builder.addDnsServer(dnsServer)
+        val dnsServers = options.dnsServerAddress
+        while (dnsServers.hasNext()) {
+            val dnsServer = dnsServers.next()
+            if (dnsServer.isNotEmpty()) {
+                builder.addDnsServer(dnsServer)
+            }
         }
 
         val pfd = builder.establish() ?: throw IllegalStateException("Failed to establish TUN")
@@ -145,6 +148,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         appendLog("${notification.title}: ${notification.body}")
     }
     override fun cancelNotification(identifier: String, typeID: Int) {}
+    override fun checkPlatformShell(): Boolean = false
 
     // --- CommandServerHandler ---
 
