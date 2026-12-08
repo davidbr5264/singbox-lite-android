@@ -30,7 +30,6 @@ jobs:
 
       - name: Install SagerNet gomobile
         run: |
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.12479018" >> $GITHUB_ENV
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> $GITHUB_ENV
           go install -v github.com/sagernet/gomobile/cmd/gomobile@latest
           go install -v github.com/sagernet/gomobile/cmd/gobind@latest
@@ -42,14 +41,7 @@ jobs:
           cd /tmp/sing-box
           VERSION=$(go run ./cmd/internal/read_tag || echo "1.15.0")
           mkdir -p ${{ github.workspace }}/app/libs
-          gomobile bind -v \
-            -androidapi 26 \
-            -target=android/arm64 \
-            -trimpath \
-            -ldflags="-X github.com/sagernet/sing-box/constant.Version=$VERSION -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=" \
-            -tags="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0" \
-            -o ${{ github.workspace }}/app/libs/libbox.aar \
-            ./experimental/libbox
+          gomobile bind -v             -androidapi 26             -javapkg=io.nekohasekai             -target=android/arm64             -trimpath             -ldflags="-X github.com/sagernet/sing-box/constant.Version=$VERSION -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="             -tags="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0"             -o ${{ github.workspace }}/app/libs/libbox.aar             ./experimental/libbox
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

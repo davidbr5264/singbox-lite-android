@@ -4,7 +4,7 @@ Minimalist, lightweight Android VPN client powered by `sing-box` (`libbox`) and 
 
 ## Quick Cloud Build (Zero Local Setup)
 1. Create a new GitHub repository and push all files from this archive to the `main` branch.
-2. Open the **Actions** tab on GitHub and wait for the **Build sing-box Lite APK** workflow to finish (~6 minutes).
+2. Open the **Actions** tab on GitHub and wait for the **Build sing-box Lite APK** workflow to finish (~5 minutes).
 3. Download the **`singbox-lite-debug`** artifact (`app-debug.apk`) and install it on your Android device.
 
 ## Supported Share Links
