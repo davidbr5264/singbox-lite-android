@@ -109,7 +109,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         builder.addDisallowedApplication(packageName)
 
-        val dnsServer = options.dnsServerAddress.address()
+        val dnsServer = options.dnsServerAddress.value
         if (dnsServer.isNotEmpty()) {
             builder.addDnsServer(dnsServer)
         }
@@ -144,7 +144,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun sendNotification(notification: io.nekohasekai.libbox.Notification) {
         appendLog("${notification.title}: ${notification.body}")
     }
-    override fun cancelNotification(identifier: String) {}
+    override fun cancelNotification(notification: io.nekohasekai.libbox.Notification) {}
 
     // --- CommandServerHandler ---
 
