@@ -23,12 +23,13 @@ jobs:
         with:
           go-version: '1.26.x'
 
-      - name: Setup Android SDK
+      - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
 
-      - name: Install NDK & SagerNet gomobile
+      - name: Install SagerNet gomobile
         run: |
-          sdkmanager "ndk;27.2.12479018"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
           go install -v github.com/sagernet/gomobile/cmd/gomobile@latest
           go install -v github.com/sagernet/gomobile/cmd/gobind@latest
