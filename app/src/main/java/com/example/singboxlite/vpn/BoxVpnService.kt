@@ -12,7 +12,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-class BoxVpnService : VpnService(), PlatformInterface {
+class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     companion object {
         const val ACTION_START = "ACTION_START"
@@ -29,7 +29,7 @@ class BoxVpnService : VpnService(), PlatformInterface {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var boxService: BoxService? = null
+    private var commandServer: CommandServer? = null
     private var tunFd: ParcelFileDescriptor? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -56,9 +56,10 @@ class BoxVpnService : VpnService(), PlatformInterface {
                 }
             )
             Libbox.checkConfig(configJson)
-            val service = Libbox.newService(configJson, this)
-            service.start()
-            boxService = service
+            val server = Libbox.newCommandServer(this, this)
+            server.start()
+            server.startOrReloadService(configJson, OverrideOptions())
+            commandServer = server
             _isRunning.value = true
             appendLog("INFO: sing-box tunnel started.")
             updateNotification("Connected")
@@ -70,8 +71,9 @@ class BoxVpnService : VpnService(), PlatformInterface {
 
     private fun stopCore() {
         try {
-            boxService?.close()
-            boxService = null
+            commandServer?.closeService()
+            commandServer?.close()
+            commandServer = null
             tunFd?.close()
             tunFd = null
         } catch (_: Exception) {
@@ -81,6 +83,8 @@ class BoxVpnService : VpnService(), PlatformInterface {
             stopSelf()
         }
     }
+
+    // --- PlatformInterface ---
 
     override fun openTun(options: TunOptions): Int {
         val builder = Builder()
@@ -105,7 +109,7 @@ class BoxVpnService : VpnService(), PlatformInterface {
 
         builder.addDisallowedApplication(packageName)
 
-        val dnsServer = options.dnsServerAddress.value
+        val dnsServer = options.dnsServerAddress.address()
         if (dnsServer.isNotEmpty()) {
             builder.addDnsServer(dnsServer)
         }
@@ -119,12 +123,7 @@ class BoxVpnService : VpnService(), PlatformInterface {
         protect(fd)
     }
 
-    override fun writeLog(message: String) {
-        appendLog(message)
-    }
-
     override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
-    override fun useProcFS(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
 
     override fun findConnectionOwner(
         ipProtocol: Int,
@@ -132,10 +131,8 @@ class BoxVpnService : VpnService(), PlatformInterface {
         sourcePort: Int,
         destinationAddress: String,
         destinationPort: Int
-    ): Int = -1
+    ): ConnectionOwner = ConnectionOwner()
 
-    override fun packageNameByUid(uid: Int): String = ""
-    override fun uidByPackageName(packageName: String): Int = -1
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {}
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {}
     override fun getInterfaces(): NetworkInterfaceIterator? = null
@@ -144,7 +141,23 @@ class BoxVpnService : VpnService(), PlatformInterface {
     override fun clearDNSCache() {}
     override fun readWIFIState(): WIFIState? = null
     override fun localDNSTransport(): LocalDNSTransport? = null
-    override fun systemCertificates(): StringIterator? = null
+    override fun sendNotification(notification: io.nekohasekai.libbox.Notification) {
+        appendLog("${notification.title}: ${notification.body}")
+    }
+    override fun cancelNotification(identifier: String) {}
+
+    // --- CommandServerHandler ---
+
+    override fun serviceStop() {
+        stopCore()
+    }
+
+    override fun serviceReload() {}
+    override fun getSystemProxyStatus(): SystemProxyStatus? = null
+    override fun setSystemProxyEnabled(isEnabled: Boolean) {}
+    override fun writeDebugMessage(message: String) {
+        appendLog(message)
+    }
 
     private fun appendLog(line: String) {
         _logs.value = (_logs.value + line).takeLast(150)
