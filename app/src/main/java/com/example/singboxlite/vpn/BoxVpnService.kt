@@ -133,7 +133,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val builder = Builder()
             .setSession("sing-box Lite")
             .setMtu(options.mtu)
-            .setBlocking(true)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)

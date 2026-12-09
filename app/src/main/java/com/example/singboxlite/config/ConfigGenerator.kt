@@ -16,7 +16,7 @@ object ConfigGenerator {
 
     /**
      * Parses one or more newline-separated share links (or a Base64 subscription payload)
-     * and generates a hardened, zero-plaintext-DNS sing-box 1.14+ / 1.15+ Android config.json.
+     * and generates a hardened, official-template-aligned sing-box 1.14+ / 1.15+ Android config.json.
      */
     fun buildConfigFromInput(rawInput: String, strictTlsVerify: Boolean = true): String {
         val lines = decodeInputLines(rawInput)
@@ -83,7 +83,7 @@ object ConfigGenerator {
 
         val rootConfig = buildJsonObject {
             putJsonObject("log") {
-                put("level", "warn")
+                put("level", "info")
                 put("timestamp", true)
             }
 
@@ -92,22 +92,12 @@ object ConfigGenerator {
                 put("client_subnet", "0.0.0.0/0")
                 put("reverse_mapping", true)
                 putJsonArray("servers") {
-                    // Encrypted IP-based DoH (zero plaintext UDP bootstrap)
+                    // Bootstrap/direct resolver using Go native dialer over protected physical NIC
                     add(
                         buildJsonObject {
-                            put("type", "https")
+                            put("type", "local")
                             put("tag", "direct_dns")
-                            put("server", "1.1.1.1")
-                            put("path", "/dns-query")
-                            putJsonObject("tls") {
-                                put("enabled", true)
-                                put("server_name", "one.one.one.one")
-                                put("min_version", "1.3")
-                                putJsonObject("utls") {
-                                    put("enabled", true)
-                                    put("fingerprint", "chrome")
-                                }
-                            }
+                            put("prefer_go", true)
                         }
                     )
                     // Primary proxied DoH resolver with TLS 1.3 + uTLS Chrome fingerprint
@@ -221,7 +211,6 @@ object ConfigGenerator {
                         }
                         put("mtu", 1400)
                         put("auto_route", true)
-                        put("strict_route", true)
                     }
                 )
             }
@@ -320,12 +309,6 @@ object ConfigGenerator {
                         buildJsonObject {
                             put("outbound", "direct")
                             put("ip_is_private", true)
-                        }
-                    )
-                    add(
-                        buildJsonObject {
-                            put("outbound", "proxy")
-                            putJsonArray("port_range") { add("0:65535") }
                         }
                     )
                 }
