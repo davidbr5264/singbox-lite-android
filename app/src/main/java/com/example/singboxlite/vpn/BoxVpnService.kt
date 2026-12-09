@@ -7,22 +7,29 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.DnsResolver
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.service.quicksettings.TileService
 import com.example.singboxlite.R
+import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.PerAppMode
 import com.example.singboxlite.config.PerAppPrefs
 import io.nekohasekai.libbox.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.io.RandomAccessFile
+import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.concurrent.Executors
 
 class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
@@ -30,6 +37,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
         const val EXTRA_CONFIG = "EXTRA_CONFIG"
+        const val EXTRA_LINKS = "EXTRA_LINKS"
+        const val EXTRA_STRICT_TLS = "EXTRA_STRICT_TLS"
         private const val CHANNEL_ID = "singbox_vpn_channel"
         private const val NOTIFICATION_ID = 1
 
@@ -63,13 +72,33 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var interfaceListener: InterfaceUpdateListener? = null
     private var lastReportedInterface: String = ""
+    @Volatile
+    private var activeUnderlyingNetwork: Network? = null
+    private var logTailJob: Job? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                val configJson = intent.getStringExtra(EXTRA_CONFIG) ?: return START_NOT_STICKY
+                val logFile = File(filesDir, "singbox.log")
+                val rawLinks = intent.getStringExtra(EXTRA_LINKS)
+                val strictTls = intent.getBooleanExtra(EXTRA_STRICT_TLS, true)
+                val configJson = if (!rawLinks.isNullOrBlank()) {
+                    runCatching {
+                        ConfigGenerator.buildConfigFromInput(
+                            rawInput = rawLinks,
+                            strictTlsVerify = strictTls,
+                            logOutputPath = logFile.absolutePath
+                        )
+                    }.getOrElse {
+                        appendLog("FATAL: ${it.message}")
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
+                } else {
+                    intent.getStringExtra(EXTRA_CONFIG) ?: return START_NOT_STICKY
+                }
                 startForeground(NOTIFICATION_ID, buildNotification("Connecting..."))
-                serviceScope.launch { startCore(configJson) }
+                serviceScope.launch { startCore(configJson, logFile) }
             }
             ACTION_STOP -> {
                 stopCore()
@@ -88,8 +117,14 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    private fun startCore(configJson: String) {
+    private fun startCore(configJson: String, logFile: File) {
         try {
+            runCatching {
+                if (logFile.exists()) logFile.delete()
+                logFile.createNewFile()
+            }
+            startLogTailer(logFile)
+
             Libbox.setup(
                 SetupOptions().apply {
                     basePath = filesDir.absolutePath
@@ -111,8 +146,34 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    private fun startLogTailer(logFile: File) {
+        logTailJob?.cancel()
+        logTailJob = serviceScope.launch {
+            var offset = 0L
+            while (isActive) {
+                runCatching {
+                    if (logFile.exists() && logFile.length() > offset) {
+                        RandomAccessFile(logFile, "r").use { raf ->
+                            raf.seek(offset)
+                            var line = raf.readLine()
+                            while (line != null) {
+                                val decoded = String(line.toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
+                                if (decoded.isNotBlank()) appendLog(decoded)
+                                line = raf.readLine()
+                            }
+                            offset = raf.filePointer
+                        }
+                    }
+                }
+                delay(350)
+            }
+        }
+    }
+
     private fun stopCore() {
         try {
+            logTailJob?.cancel()
+            logTailJob = null
             unregisterDefaultNetworkCallback()
             commandServer?.closeService()
             commandServer?.close()
@@ -265,6 +326,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
 
             override fun onLost(network: Network) {
+                if (activeUnderlyingNetwork == network) {
+                    activeUnderlyingNetwork = null
+                }
                 pushCurrentUnderlyingNetwork(cm, listener)
             }
         }
@@ -292,6 +356,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             runCatching { cm?.unregisterNetworkCallback(cb) }
         }
         defaultNetworkCallback = null
+        activeUnderlyingNetwork = null
         lastReportedInterface = ""
     }
 
@@ -320,6 +385,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (fallback != null) {
             reportNetwork(cm, fallback, listener)
         } else {
+            activeUnderlyingNetwork = null
             lastReportedInterface = ""
             runCatching { listener.updateDefaultInterface("", -1, false, false) }
         }
@@ -336,6 +402,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val caps = capabilities ?: return
         if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return
 
+        activeUnderlyingNetwork = network
         val ifName = lp.interfaceName ?: return
         val ifIndex = runCatching { NetworkInterface.getByName(ifName)?.index ?: -1 }.getOrDefault(-1)
         if (ifIndex < 0) return
@@ -356,6 +423,50 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    override fun localDNSTransport(): LocalDNSTransport = object : LocalDNSTransport {
+        override fun raw(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+
+        override fun lookup(ctx: ExchangeContext, network: String, domain: String) {
+            try {
+                val net = activeUnderlyingNetwork
+                val addresses = if (net != null) {
+                    net.getAllByName(domain)
+                } else {
+                    InetAddress.getAllByName(domain)
+                }
+                ctx.success(addresses.mapNotNull { it.hostAddress }.joinToString("\n"))
+            } catch (_: Exception) {
+                ctx.errorCode(3)
+            }
+        }
+
+        override fun exchange(ctx: ExchangeContext, message: ByteArray) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                ctx.errorCode(3)
+                return
+            }
+            val net = activeUnderlyingNetwork
+            val signal = CancellationSignal()
+            ctx.onCancel { signal.cancel() }
+            DnsResolver.getInstance().rawQuery(
+                net,
+                message,
+                DnsResolver.FLAG_EMPTY,
+                Executors.newSingleThreadExecutor(),
+                signal,
+                object : DnsResolver.Callback<ByteArray> {
+                    override fun onAnswer(answer: ByteArray, rcode: Int) {
+                        if (rcode == 0) ctx.rawSuccess(answer) else ctx.errorCode(rcode)
+                    }
+
+                    override fun onError(error: DnsResolver.DnsException) {
+                        ctx.errorCode(3)
+                    }
+                }
+            )
+        }
+    }
+
     override fun startNeighborMonitor(listener: NeighborUpdateListener) {}
     override fun closeNeighborMonitor(listener: NeighborUpdateListener) {}
     override fun getInterfaces(): NetworkInterfaceIterator? = null
@@ -363,7 +474,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun includeAllNetworks(): Boolean = false
     override fun clearDNSCache() {}
     override fun readWIFIState(): WIFIState? = null
-    override fun localDNSTransport(): LocalDNSTransport? = null
     override fun sendNotification(notification: io.nekohasekai.libbox.Notification) {
         appendLog("${notification.title}: ${notification.body}")
     }

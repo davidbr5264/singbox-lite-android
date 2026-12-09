@@ -92,6 +92,8 @@ fun SingBoxScreen() {
         val intent = Intent(context, BoxVpnService::class.java).apply {
             action = BoxVpnService.ACTION_START
             putExtra(BoxVpnService.EXTRA_CONFIG, configJson)
+            putExtra(BoxVpnService.EXTRA_LINKS, shareInput)
+            putExtra(BoxVpnService.EXTRA_STRICT_TLS, strictTlsVerify)
         }
         context.startForegroundService(intent)
     }

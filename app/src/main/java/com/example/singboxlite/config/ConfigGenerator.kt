@@ -18,7 +18,7 @@ object ConfigGenerator {
      * Parses one or more newline-separated share links (or a Base64 subscription payload)
      * and generates a hardened, official-template-aligned sing-box 1.14+ / 1.15+ Android config.json.
      */
-    fun buildConfigFromInput(rawInput: String, strictTlsVerify: Boolean = true): String {
+    fun buildConfigFromInput(rawInput: String, strictTlsVerify: Boolean = true, logOutputPath: String? = null): String {
         val lines = decodeInputLines(rawInput)
         val parsedNodes = mutableListOf<JsonObject>()
         val proxyDomains = linkedSetOf<String>()
@@ -84,6 +84,7 @@ object ConfigGenerator {
         val rootConfig = buildJsonObject {
             putJsonObject("log") {
                 put("level", "info")
+                logOutputPath?.let { put("output", it) }
                 put("timestamp", true)
             }
 
@@ -92,12 +93,11 @@ object ConfigGenerator {
                 put("client_subnet", "0.0.0.0/0")
                 put("reverse_mapping", true)
                 putJsonArray("servers") {
-                    // Bootstrap/direct resolver using Go native dialer over protected physical NIC
+                    // Bootstrap/direct resolver delegated to Android LocalDNSTransport on physical NIC
                     add(
                         buildJsonObject {
                             put("type", "local")
                             put("tag", "direct_dns")
-                            put("prefer_go", true)
                         }
                     )
                     // Primary proxied DoH resolver with TLS 1.3 + uTLS Chrome fingerprint
