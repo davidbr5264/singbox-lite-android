@@ -689,7 +689,7 @@ fun PerAppRoutingDialog(
                     (q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q))
             }
             .sortedWith(
-                compareByDescending<InstalledAppInfo> { selected.contains(app.packageName) }
+                compareByDescending<InstalledAppInfo> { selected.contains(it.packageName) }
                     .thenBy { it.label.lowercase() }
             )
     }
