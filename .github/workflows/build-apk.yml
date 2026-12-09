@@ -43,7 +43,7 @@ jobs:
           mkdir -p ${{ github.workspace }}/app/libs
           gomobile bind -v             -androidapi 26             -javapkg=io.nekohasekai             -target=android/arm64             -trimpath             -ldflags="-X github.com/sagernet/sing-box/constant.Version=$VERSION -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="             -tags="with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0"             -o ${{ github.workspace }}/app/libs/libbox.aar             ./experimental/libbox
           unzip -p ${{ github.workspace }}/app/libs/libbox.aar classes.jar > /tmp/libbox.jar
-          javap -cp /tmp/libbox.jar io.nekohasekai.libbox.PlatformInterface
+          javap -cp /tmp/libbox.jar io.nekohasekai.libbox.PlatformInterface io.nekohasekai.libbox.CommandServerHandler
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
