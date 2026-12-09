@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">sing-box Lite</string>
+    <string name="qs_tile_label">sing-box VPN</string>
 </resources>

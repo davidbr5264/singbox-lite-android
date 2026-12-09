@@ -2,8 +2,11 @@ package com.example.singboxlite
 
 import android.Manifest
 import android.app.Activity
+import android.app.StatusBarManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -11,18 +14,31 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.singboxlite.config.ConfigGenerator
+import com.example.singboxlite.config.InstalledAppInfo
+import com.example.singboxlite.config.PerAppMode
+import com.example.singboxlite.config.PerAppPrefs
+import com.example.singboxlite.vpn.BoxTileService
 import com.example.singboxlite.vpn.BoxVpnService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,9 +56,17 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun SingBoxScreen() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("singbox_prefs", Context.MODE_PRIVATE) }
+
     var shareInput by remember { mutableStateOf(prefs.getString("last_links", "") ?: "") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+
+    var perAppMode by remember { mutableStateOf(PerAppPrefs.getMode(context)) }
+    var selectedPackages by remember { mutableStateOf(PerAppPrefs.getSelectedPackages(context)) }
+    var showPerAppDialog by remember { mutableStateOf(false) }
+
     val isRunning by BoxVpnService.isRunning.collectAsState()
     val logs by BoxVpnService.logs.collectAsState()
 
@@ -75,6 +99,38 @@ fun SingBoxScreen() {
         }
     }
 
+    if (showPerAppDialog) {
+        PerAppRoutingDialog(
+            initialMode = perAppMode,
+            initialSelected = selectedPackages,
+            onDismiss = { showPerAppDialog = false },
+            onSave = { newMode, newSelected ->
+                perAppMode = newMode
+                selectedPackages = newSelected
+                PerAppPrefs.saveSettings(context, newMode, newSelected)
+                showPerAppDialog = false
+
+                if (isRunning && shareInput.isNotBlank()) {
+                    runCatching { ConfigGenerator.buildConfigFromInput(shareInput) }
+                        .onSuccess { configJson ->
+                            scope.launch {
+                                context.startService(
+                                    Intent(context, BoxVpnService::class.java).apply {
+                                        action = BoxVpnService.ACTION_STOP
+                                    }
+                                )
+                                delay(400)
+                                launchVpnService(configJson)
+                                statusBanner = "Per-app routing updated and tunnel restarted."
+                            }
+                        }
+                } else {
+                    statusBanner = "Per-app routing saved (${PerAppPrefs.summaryText(newMode, newSelected.size)})."
+                }
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -90,13 +146,22 @@ fun SingBoxScreen() {
             label = { Text("Share link(s) or Base64 subscription") },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(150.dp)
+                .height(140.dp)
         )
 
         errorMessage?.let {
             Text(
                 text = it,
                 color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(top = 6.dp)
+            )
+        }
+
+        statusBanner?.let {
+            Text(
+                text = it,
+                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(top = 6.dp)
             )
         }
@@ -127,13 +192,64 @@ fun SingBoxScreen() {
             Text(if (isRunning) "Disconnect" else "Connect")
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = { showPerAppDialog = true },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = "Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            OutlinedButton(
+                onClick = {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val statusBarManager = context.getSystemService(StatusBarManager::class.java)
+                        statusBarManager?.requestAddTileService(
+                            ComponentName(context, BoxTileService::class.java),
+                            "sing-box VPN",
+                            Icon.createWithResource(context, R.drawable.ic_vpn_tile),
+                            context.mainExecutor
+                        ) { resultCode ->
+                            statusBanner = when (resultCode) {
+                                StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                                    "Added 'sing-box VPN' to Quick Settings."
+                                StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                                    "'sing-box VPN' is already in Quick Settings."
+                                else ->
+                                    "Pull down status bar, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings."
+                            }
+                        }
+                    } else {
+                        statusBanner =
+                            "Pull down status bar twice, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings."
+                    }
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = "Status Bar Tile",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
         Text("Core Logs", style = MaterialTheme.typography.titleMedium)
 
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 8.dp)
+                .padding(top = 6.dp)
         ) {
             items(logs) { line ->
                 Text(
@@ -142,6 +258,212 @@ fun SingBoxScreen() {
                     fontSize = 12.sp,
                     modifier = Modifier.padding(vertical = 2.dp)
                 )
+            }
+        }
+    }
+}
+
+@Composable
+fun PerAppRoutingDialog(
+    initialMode: PerAppMode,
+    initialSelected: Set<String>,
+    onDismiss: () -> Unit,
+    onSave: (PerAppMode, Set<String>) -> Unit
+) {
+    val context = LocalContext.current
+    var mode by remember { mutableStateOf(initialMode) }
+    var selected by remember { mutableStateOf(initialSelected) }
+    var searchQuery by remember { mutableStateOf("") }
+    var showSystemApps by remember { mutableStateOf(false) }
+    var installedApps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(true) }
+
+    LaunchedEffect(Unit) {
+        installedApps = withContext(Dispatchers.IO) {
+            PerAppPrefs.loadInstalledApps(context)
+        }
+        isLoading = false
+    }
+
+    val filteredApps = remember(installedApps, searchQuery, showSystemApps, selected) {
+        val q = searchQuery.trim().lowercase()
+        installedApps
+            .filter { app ->
+                (showSystemApps || !app.isSystemApp || selected.contains(app.packageName)) &&
+                    (q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q))
+            }
+            .sortedWith(
+                compareByDescending<InstalledAppInfo> { selected.contains(it.packageName) }
+                    .thenBy { it.label.lowercase() }
+            )
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .fillMaxHeight(0.86f),
+            shape = MaterialTheme.shapes.large,
+            tonalElevation = 6.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp)
+            ) {
+                Text("Per-App Proxy Routing", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PerAppMode.entries.forEach { option ->
+                        FilterChip(
+                            selected = mode == option,
+                            onClick = { mode = option },
+                            label = {
+                                Text(
+                                    text = option.label,
+                                    fontSize = 12.sp,
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                Text(
+                    text = when (mode) {
+                        PerAppMode.ALL -> "All device traffic routes through sing-box."
+                        PerAppMode.INCLUDE -> "Only checked apps use sing-box; all other apps connect directly."
+                        PerAppMode.EXCLUDE -> "Checked apps bypass sing-box directly; all other apps use sing-box."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (mode != PerAppMode.ALL) {
+                    Spacer(Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        label = { Text("Search app name or package") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = showSystemApps,
+                                onCheckedChange = { showSystemApps = it }
+                            )
+                            Text("System apps", style = MaterialTheme.typography.bodySmall)
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = {
+                                selected = selected + filteredApps.map { it.packageName }
+                            }) {
+                                Text("Select Shown")
+                            }
+                            TextButton(onClick = { selected = emptySet() }) {
+                                Text("Clear (${selected.size})")
+                            }
+                        }
+                    }
+
+                    if (isLoading) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator()
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
+                            items(filteredApps, key = { it.packageName }) { app ->
+                                val checked = selected.contains(app.packageName)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            selected = if (checked) {
+                                                selected - app.packageName
+                                            } else {
+                                                selected + app.packageName
+                                            }
+                                        }
+                                        .padding(vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = { isChecked ->
+                                            selected = if (isChecked) {
+                                                selected + app.packageName
+                                            } else {
+                                                selected - app.packageName
+                                            }
+                                        }
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = app.label,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = app.packageName,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel")
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = { onSave(mode, selected) }) {
+                        Text("Save")
+                    }
+                }
             }
         }
     }

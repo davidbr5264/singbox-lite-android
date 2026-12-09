@@ -3,10 +3,15 @@ package com.example.singboxlite.vpn
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.service.quicksettings.TileService
+import com.example.singboxlite.R
+import com.example.singboxlite.config.PerAppMode
+import com.example.singboxlite.config.PerAppPrefs
 import io.nekohasekai.libbox.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,6 +51,16 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         return START_STICKY
     }
 
+    private fun setRunningState(running: Boolean) {
+        _isRunning.value = running
+        runCatching {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, BoxTileService::class.java)
+            )
+        }
+    }
+
     private fun startCore(configJson: String) {
         try {
             Libbox.setup(
@@ -60,7 +75,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             server.start()
             server.startOrReloadService(configJson, OverrideOptions())
             commandServer = server
-            _isRunning.value = true
+            setRunningState(true)
             appendLog("INFO: sing-box tunnel started.")
             updateNotification("Connected")
         } catch (e: Exception) {
@@ -78,7 +93,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             tunFd = null
         } catch (_: Exception) {
         } finally {
-            _isRunning.value = false
+            setRunningState(false)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -107,7 +122,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             builder.addRoute("::", 0)
         }
 
-        builder.addDisallowedApplication(packageName)
+        applyPerAppRouting(builder)
 
         val dnsServers = options.dnsServerAddress
         while (dnsServers.hasNext()) {
@@ -120,6 +135,48 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val pfd = builder.establish() ?: throw IllegalStateException("Failed to establish TUN")
         tunFd = pfd
         return pfd.fd
+    }
+
+    private fun applyPerAppRouting(builder: Builder) {
+        val mode = PerAppPrefs.getMode(this)
+        val selected = PerAppPrefs.getSelectedPackages(this)
+            .filter { it.isNotBlank() && it != packageName }
+
+        when (mode) {
+            PerAppMode.ALL -> {
+                builder.addDisallowedApplication(packageName)
+                appendLog("INFO: Per-app routing = All Apps")
+            }
+            PerAppMode.INCLUDE -> {
+                if (selected.isEmpty()) {
+                    builder.addDisallowedApplication(packageName)
+                    appendLog("WARN: Proxy Selected mode has 0 apps; defaulting to All Apps")
+                } else {
+                    var addedCount = 0
+                    selected.forEach { pkg ->
+                        if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) {
+                            addedCount++
+                        }
+                    }
+                    if (addedCount == 0) {
+                        builder.addDisallowedApplication(packageName)
+                        appendLog("WARN: No valid target packages found; defaulting to All Apps")
+                    } else {
+                        appendLog("INFO: Per-app routing = Proxy Only ($addedCount apps)")
+                    }
+                }
+            }
+            PerAppMode.EXCLUDE -> {
+                builder.addDisallowedApplication(packageName)
+                var excludedCount = 0
+                selected.forEach { pkg ->
+                    if (runCatching { builder.addDisallowedApplication(pkg) }.isSuccess) {
+                        excludedCount++
+                    }
+                }
+                appendLog("INFO: Per-app routing = Bypass ($excludedCount apps)")
+            }
+        }
     }
 
     override fun autoDetectInterfaceControl(fd: Int) {
@@ -206,7 +263,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("sing-box Lite")
             .setContentText(status)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_vpn_tile)
             .build()
     }
 
