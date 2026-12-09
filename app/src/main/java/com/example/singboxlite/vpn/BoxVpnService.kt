@@ -186,7 +186,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun serviceReload() {}
     override fun getSystemProxyStatus(): SystemProxyStatus? = null
     override fun setSystemProxyEnabled(isEnabled: Boolean) {}
-    override fun connectSSHAgent(): XPCDialer? = null
+    override fun connectSSHAgent(): Int = -1
+    override fun triggerNativeCrash() {}
     override fun writeDebugMessage(message: String) {
         appendLog(message)
     }
