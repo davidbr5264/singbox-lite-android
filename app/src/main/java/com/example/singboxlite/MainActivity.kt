@@ -36,7 +36,12 @@ import com.example.singboxlite.config.PerAppMode
 import com.example.singboxlite.config.PerAppPrefs
 import com.example.singboxlite.config.SecureStorage
 import com.example.singboxlite.vpn.BoxTileService
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import com.example.singboxlite.vpn.BoxVpnService
+import com.example.singboxlite.vpn.VpnStateBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -74,8 +79,34 @@ fun SingBoxScreen() {
     var selectedPackages by remember { mutableStateOf(PerAppPrefs.getSelectedPackages(context)) }
     var showPerAppDialog by remember { mutableStateOf(false) }
 
-    val isRunning by BoxVpnService.isRunning.collectAsState()
-    val logs by BoxVpnService.logs.collectAsState()
+    var isRunning by remember { mutableStateOf(VpnStateBridge.isRunning(context)) }
+    var logs by remember { mutableStateOf(VpnStateBridge.readRecentLogs(context)) }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                isRunning = intent?.getBooleanExtra(VpnStateBridge.EXTRA_RUNNING, false)
+                    ?: VpnStateBridge.isRunning(context)
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(VpnStateBridge.ACTION_VPN_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        onDispose {
+            runCatching { context.unregisterReceiver(receiver) }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            isRunning = VpnStateBridge.isRunning(context)
+            logs = VpnStateBridge.readRecentLogs(context)
+            delay(600)
+        }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -94,6 +125,8 @@ fun SingBoxScreen() {
             putExtra(BoxVpnService.EXTRA_CONFIG, configJson)
             putExtra(BoxVpnService.EXTRA_LINKS, shareInput)
             putExtra(BoxVpnService.EXTRA_STRICT_TLS, strictTlsVerify)
+            putExtra(BoxVpnService.EXTRA_PER_APP_MODE, perAppMode.name)
+            putStringArrayListExtra(BoxVpnService.EXTRA_PER_APP_PACKAGES, ArrayList(selectedPackages))
         }
         context.startForegroundService(intent)
     }
@@ -305,7 +338,8 @@ fun SingBoxScreen() {
                     SecureStorage.wipeLinks(context)
                     shareInput = ""
                     errorMessage = null
-                    BoxVpnService.clearLogs()
+                    VpnStateBridge.clearLogs(context)
+                    logs = emptyList()
                     statusBanner = "Encrypted credentials and logs wiped from device."
                 },
                 modifier = Modifier.weight(1f)

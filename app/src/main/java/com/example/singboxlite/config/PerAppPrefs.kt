@@ -42,7 +42,7 @@ object PerAppPrefs {
             .edit()
             .putString(KEY_MODE, mode.name)
             .putStringSet(KEY_PACKAGES, packages.toSet())
-            .apply()
+            .commit()
     }
 
     fun summaryText(mode: PerAppMode, selectedCount: Int): String = when (mode) {

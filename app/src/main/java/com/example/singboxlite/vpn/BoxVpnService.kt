@@ -23,12 +23,10 @@ import com.example.singboxlite.config.PerAppMode
 import com.example.singboxlite.config.PerAppPrefs
 import io.nekohasekai.libbox.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
-import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
@@ -39,33 +37,14 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         const val EXTRA_CONFIG = "EXTRA_CONFIG"
         const val EXTRA_LINKS = "EXTRA_LINKS"
         const val EXTRA_STRICT_TLS = "EXTRA_STRICT_TLS"
+        const val EXTRA_PER_APP_MODE = "EXTRA_PER_APP_MODE"
+        const val EXTRA_PER_APP_PACKAGES = "EXTRA_PER_APP_PACKAGES"
         private const val CHANNEL_ID = "singbox_vpn_channel"
         private const val NOTIFICATION_ID = 1
-
-        private val _isRunning = MutableStateFlow(false)
-        val isRunning = _isRunning.asStateFlow()
-
-        private val _logs = MutableStateFlow<List<String>>(emptyList())
-        val logs = _logs.asStateFlow()
-
-        private val secretUriRegex = Regex(
-            """(vless|hy2|hysteria2|tuic|trojan|ss|anytls)://[^\s"']+""",
-            RegexOption.IGNORE_CASE
-        )
-        private val uuidRegex = Regex(
-            """[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"""
-        )
-
-        fun clearLogs() {
-            _logs.value = emptyList()
-        }
-
-        private fun sanitizeLog(raw: String): String =
-            raw.replace(secretUriRegex, "[REDACTED_URI]")
-                .replace(uuidRegex, "[REDACTED_UUID]")
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val dnsExecutor: ExecutorService = Executors.newFixedThreadPool(2)
     private var commandServer: CommandServer? = null
     private var tunFd: ParcelFileDescriptor? = null
 
@@ -74,14 +53,20 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var lastReportedInterface: String = ""
     @Volatile
     private var activeUnderlyingNetwork: Network? = null
-    private var logTailJob: Job? = null
+
+    private var pendingPerAppMode: PerAppMode? = null
+    private var pendingPerAppPackages: Set<String>? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                val logFile = File(filesDir, "singbox.log")
+                val logFile = VpnStateBridge.logFile(this)
                 val rawLinks = intent.getStringExtra(EXTRA_LINKS)
                 val strictTls = intent.getBooleanExtra(EXTRA_STRICT_TLS, true)
+                val modeName = intent.getStringExtra(EXTRA_PER_APP_MODE)
+                pendingPerAppMode = if (modeName != null) PerAppMode.fromName(modeName) else null
+                pendingPerAppPackages = intent.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
+
                 val configJson = if (!rawLinks.isNullOrBlank()) {
                     runCatching {
                         ConfigGenerator.buildConfigFromInput(
@@ -108,7 +93,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun setRunningState(running: Boolean) {
-        _isRunning.value = running
+        VpnStateBridge.setRunning(this, running)
         runCatching {
             TileService.requestListeningState(
                 this,
@@ -123,7 +108,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 if (logFile.exists()) logFile.delete()
                 logFile.createNewFile()
             }
-            startLogTailer(logFile)
 
             Libbox.setup(
                 SetupOptions().apply {
@@ -132,13 +116,15 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     tempPath = cacheDir.absolutePath
                 }
             )
+            Libbox.setMemoryLimit(true)
             Libbox.checkConfig(configJson)
             val server = Libbox.newCommandServer(this, this)
             server.start()
             server.startOrReloadService(configJson, OverrideOptions())
+            Libbox.setMemoryLimit(true)
             commandServer = server
             setRunningState(true)
-            appendLog("INFO: Encrypted DoH + sing-box tunnel started.")
+            appendLog("INFO: Encrypted DoH + sing-box tunnel started (:bg low-RAM mode).")
             updateNotification("Connected (DoH Encrypted)")
         } catch (e: Exception) {
             appendLog("FATAL: ${e.message}")
@@ -146,34 +132,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    private fun startLogTailer(logFile: File) {
-        logTailJob?.cancel()
-        logTailJob = serviceScope.launch {
-            var offset = 0L
-            while (isActive) {
-                runCatching {
-                    if (logFile.exists() && logFile.length() > offset) {
-                        RandomAccessFile(logFile, "r").use { raf ->
-                            raf.seek(offset)
-                            var line = raf.readLine()
-                            while (line != null) {
-                                val decoded = String(line.toByteArray(Charsets.ISO_8859_1), Charsets.UTF_8)
-                                if (decoded.isNotBlank()) appendLog(decoded)
-                                line = raf.readLine()
-                            }
-                            offset = raf.filePointer
-                        }
-                    }
-                }
-                delay(350)
-            }
-        }
-    }
-
     private fun stopCore() {
         try {
-            logTailJob?.cancel()
-            logTailJob = null
             unregisterDefaultNetworkCallback()
             commandServer?.closeService()
             commandServer?.close()
@@ -240,9 +200,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun applyPerAppRouting(builder: Builder) {
-        val mode = PerAppPrefs.getMode(this)
-        val selected = PerAppPrefs.getSelectedPackages(this)
-            .filter { it.isNotBlank() && it != packageName }
+        val mode = pendingPerAppMode ?: PerAppPrefs.getMode(this)
+        val rawSelected = pendingPerAppPackages ?: PerAppPrefs.getSelectedPackages(this)
+        val selected = rawSelected.filter { it.isNotBlank() && it != packageName }
 
         when (mode) {
             PerAppMode.ALL -> {
@@ -452,7 +412,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 net,
                 message,
                 DnsResolver.FLAG_EMPTY,
-                Executors.newSingleThreadExecutor(),
+                dnsExecutor,
                 signal,
                 object : DnsResolver.Callback<ByteArray> {
                     override fun onAnswer(answer: ByteArray, rcode: Int) {
@@ -469,6 +429,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun startNeighborMonitor(listener: NeighborUpdateListener) {}
     override fun closeNeighborMonitor(listener: NeighborUpdateListener) {}
+
     override fun getInterfaces(): NetworkInterfaceIterator {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val libboxInterfaces = mutableListOf<io.nekohasekai.libbox.NetworkInterface>()
@@ -533,6 +494,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             override fun next(): String = iterator.next()
         }
     }
+
     override fun underNetworkExtension(): Boolean = false
     override fun includeAllNetworks(): Boolean = false
     override fun clearDNSCache() {}
@@ -584,7 +546,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun appendLog(line: String) {
-        _logs.value = (_logs.value + sanitizeLog(line)).takeLast(150)
+        VpnStateBridge.appendSanitizedLog(this, line)
     }
 
     private fun buildNotification(status: String): Notification {
@@ -607,6 +569,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun onDestroy() {
         stopCore()
+        dnsExecutor.shutdownNow()
         serviceScope.cancel()
         super.onDestroy()
     }

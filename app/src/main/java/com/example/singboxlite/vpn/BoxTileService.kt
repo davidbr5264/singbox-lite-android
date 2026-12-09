@@ -8,6 +8,7 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.example.singboxlite.MainActivity
 import com.example.singboxlite.config.ConfigGenerator
+import com.example.singboxlite.config.PerAppPrefs
 import com.example.singboxlite.config.SecureStorage
 
 class BoxTileService : TileService() {
@@ -19,7 +20,7 @@ class BoxTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        if (BoxVpnService.isRunning.value) {
+        if (VpnStateBridge.isRunning(this)) {
             startService(
                 Intent(this, BoxVpnService::class.java).apply {
                     action = BoxVpnService.ACTION_STOP
@@ -38,11 +39,25 @@ class BoxTileService : TileService() {
         }
 
         val strictTls = SecureStorage.isStrictTlsVerify(this)
-        val configResult = runCatching { ConfigGenerator.buildConfigFromInput(savedLinks, strictTls) }
+        val perAppMode = PerAppPrefs.getMode(this)
+        val perAppPackages = ArrayList(PerAppPrefs.getSelectedPackages(this))
+        val logPath = VpnStateBridge.logFile(this).absolutePath
+
+        val configResult = runCatching {
+            ConfigGenerator.buildConfigFromInput(
+                rawInput = savedLinks,
+                strictTlsVerify = strictTls,
+                logOutputPath = logPath
+            )
+        }
         configResult.onSuccess { configJson ->
             val startIntent = Intent(this, BoxVpnService::class.java).apply {
                 action = BoxVpnService.ACTION_START
                 putExtra(BoxVpnService.EXTRA_CONFIG, configJson)
+                putExtra(BoxVpnService.EXTRA_LINKS, savedLinks)
+                putExtra(BoxVpnService.EXTRA_STRICT_TLS, strictTls)
+                putExtra(BoxVpnService.EXTRA_PER_APP_MODE, perAppMode.name)
+                putStringArrayListExtra(BoxVpnService.EXTRA_PER_APP_PACKAGES, perAppPackages)
             }
             startForegroundService(startIntent)
             updateTile(Tile.STATE_ACTIVE, "Connected")
@@ -52,7 +67,7 @@ class BoxTileService : TileService() {
     }
 
     private fun syncTileState() {
-        val running = BoxVpnService.isRunning.value
+        val running = VpnStateBridge.isRunning(this)
         val hasSavedLinks = SecureStorage.hasSavedLinks(this)
 
         when {
