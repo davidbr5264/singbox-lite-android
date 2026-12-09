@@ -217,8 +217,6 @@ object ConfigGenerator {
 
             put("outbounds", allOutbounds)
 
-            putJsonArray("endpoints") {}
-
             putJsonObject("route") {
                 putJsonObject("default_domain_resolver") {
                     put("server", "direct_dns")

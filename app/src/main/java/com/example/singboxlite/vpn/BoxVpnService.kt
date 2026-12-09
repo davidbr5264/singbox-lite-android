@@ -469,7 +469,70 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun startNeighborMonitor(listener: NeighborUpdateListener) {}
     override fun closeNeighborMonitor(listener: NeighborUpdateListener) {}
-    override fun getInterfaces(): NetworkInterfaceIterator? = null
+    override fun getInterfaces(): NetworkInterfaceIterator {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val libboxInterfaces = mutableListOf<io.nekohasekai.libbox.NetworkInterface>()
+
+        @Suppress("DEPRECATION")
+        val networks = cm.allNetworks
+        for (network in networks) {
+            val caps = cm.getNetworkCapabilities(network) ?: continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            ) continue
+
+            val lp = cm.getLinkProperties(network) ?: continue
+            val ifName = lp.interfaceName ?: continue
+            val sysIf = runCatching { NetworkInterface.getByName(ifName) }.getOrNull() ?: continue
+            if (!sysIf.isUp || sysIf.isLoopback) continue
+
+            val cidrList = lp.linkAddresses.mapNotNull { linkAddr ->
+                val hostAddr = linkAddr.address?.hostAddress?.substringBefore('%') ?: return@mapNotNull null
+                "$hostAddr/${linkAddr.prefixLength}"
+            }
+            if (cidrList.isEmpty()) continue
+
+            val dnsList = lp.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') }
+
+            var flags = 1 // net.FlagUp
+            if (sysIf.supportsMulticast()) flags = flags or 16 // net.FlagMulticast
+            flags = if (sysIf.isPointToPoint) flags or 8 else flags or 2 // FlagPointToPoint / FlagBroadcast
+
+            val ifaceType = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Libbox.InterfaceTypeWIFI
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Libbox.InterfaceTypeCellular
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Libbox.InterfaceTypeEthernet
+                else -> Libbox.InterfaceTypeOther
+            }
+
+            val boxIf = io.nekohasekai.libbox.NetworkInterface().apply {
+                name = ifName
+                index = sysIf.index
+                mtu = runCatching { sysIf.mtu }.getOrDefault(1500).takeIf { it > 0 } ?: 1500
+                type = ifaceType
+                this.flags = flags
+                addresses = stringIteratorOf(cidrList)
+                dnsServer = stringIteratorOf(dnsList)
+                metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            }
+            libboxInterfaces.add(boxIf)
+        }
+
+        val iterator = libboxInterfaces.iterator()
+        return object : NetworkInterfaceIterator {
+            override fun hasNext(): Boolean = iterator.hasNext()
+            override fun next(): io.nekohasekai.libbox.NetworkInterface = iterator.next()
+        }
+    }
+
+    private fun stringIteratorOf(items: List<String>): StringIterator {
+        val iterator = items.iterator()
+        return object : StringIterator {
+            override fun len(): Int = items.size
+            override fun hasNext(): Boolean = iterator.hasNext()
+            override fun next(): String = iterator.next()
+        }
+    }
     override fun underNetworkExtension(): Boolean = false
     override fun includeAllNetworks(): Boolean = false
     override fun clearDNSCache() {}
