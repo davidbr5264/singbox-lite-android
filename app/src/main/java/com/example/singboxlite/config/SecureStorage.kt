@@ -16,6 +16,7 @@ object SecureStorage {
     private const val KEY_ENCRYPTED_LINKS = "enc_last_links_v1"
     private const val LEGACY_PLAINTEXT_KEY = "last_links"
     private const val KEY_STRICT_TLS = "strict_tls_verify"
+    private const val KEY_SELECTED_NODE = "selected_node_tag"
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val IV_LENGTH_BYTES = 12
@@ -96,7 +97,23 @@ object SecureStorage {
         prefs.edit()
             .remove(KEY_ENCRYPTED_LINKS)
             .remove(LEGACY_PLAINTEXT_KEY)
-            .apply()
+            .remove(KEY_SELECTED_NODE)
+            .commit()
+    }
+
+    fun getSelectedNodeTag(context: Context): String? =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_SELECTED_NODE, null)
+            ?.takeIf { it.isNotBlank() }
+
+    fun setSelectedNodeTag(context: Context, tag: String?) {
+        val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        if (tag.isNullOrBlank()) {
+            editor.remove(KEY_SELECTED_NODE)
+        } else {
+            editor.putString(KEY_SELECTED_NODE, tag)
+        }
+        editor.commit()
     }
 
     fun isStrictTlsVerify(context: Context): Boolean =

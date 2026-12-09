@@ -39,6 +39,7 @@ class BoxTileService : TileService() {
         }
 
         val strictTls = SecureStorage.isStrictTlsVerify(this)
+        val selectedNode = SecureStorage.getSelectedNodeTag(this)
         val perAppMode = PerAppPrefs.getMode(this)
         val perAppPackages = ArrayList(PerAppPrefs.getSelectedPackages(this))
         val logPath = VpnStateBridge.logFile(this).absolutePath
@@ -47,7 +48,8 @@ class BoxTileService : TileService() {
             ConfigGenerator.buildConfigFromInput(
                 rawInput = savedLinks,
                 strictTlsVerify = strictTls,
-                logOutputPath = logPath
+                logOutputPath = logPath,
+                selectedNodeTag = selectedNode
             )
         }
         configResult.onSuccess { configJson ->
@@ -56,6 +58,7 @@ class BoxTileService : TileService() {
                 putExtra(BoxVpnService.EXTRA_CONFIG, configJson)
                 putExtra(BoxVpnService.EXTRA_LINKS, savedLinks)
                 putExtra(BoxVpnService.EXTRA_STRICT_TLS, strictTls)
+                putExtra(BoxVpnService.EXTRA_SELECTED_NODE, selectedNode)
                 putExtra(BoxVpnService.EXTRA_PER_APP_MODE, perAppMode.name)
                 putStringArrayListExtra(BoxVpnService.EXTRA_PER_APP_PACKAGES, perAppPackages)
             }

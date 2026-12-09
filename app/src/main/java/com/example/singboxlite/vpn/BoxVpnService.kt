@@ -22,6 +22,7 @@ import com.example.singboxlite.R
 import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.PerAppMode
 import com.example.singboxlite.config.PerAppPrefs
+import com.example.singboxlite.config.SecureStorage
 import io.nekohasekai.libbox.*
 import kotlinx.coroutines.*
 import java.io.File
@@ -35,9 +36,11 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     companion object {
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
+        const val ACTION_RELOAD = "ACTION_RELOAD"
         const val EXTRA_CONFIG = "EXTRA_CONFIG"
         const val EXTRA_LINKS = "EXTRA_LINKS"
         const val EXTRA_STRICT_TLS = "EXTRA_STRICT_TLS"
+        const val EXTRA_SELECTED_NODE = "EXTRA_SELECTED_NODE"
         const val EXTRA_PER_APP_MODE = "EXTRA_PER_APP_MODE"
         const val EXTRA_PER_APP_PACKAGES = "EXTRA_PER_APP_PACKAGES"
         private const val CHANNEL_ID = "singbox_vpn_channel"
@@ -64,6 +67,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 val logFile = VpnStateBridge.logFile(this)
                 val rawLinks = intent.getStringExtra(EXTRA_LINKS)
                 val strictTls = intent.getBooleanExtra(EXTRA_STRICT_TLS, true)
+                val selectedNode = intent.getStringExtra(EXTRA_SELECTED_NODE)
+                    ?: SecureStorage.getSelectedNodeTag(this)
                 val modeName = intent.getStringExtra(EXTRA_PER_APP_MODE)
                 pendingPerAppMode = if (modeName != null) PerAppMode.fromName(modeName) else null
                 pendingPerAppPackages = intent.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
@@ -73,7 +78,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                         ConfigGenerator.buildConfigFromInput(
                             rawInput = rawLinks,
                             strictTlsVerify = strictTls,
-                            logOutputPath = logFile.absolutePath
+                            logOutputPath = logFile.absolutePath,
+                            selectedNodeTag = selectedNode
                         )
                     }.getOrElse {
                         appendLog("FATAL: ${it.message}")
@@ -84,7 +90,34 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     intent.getStringExtra(EXTRA_CONFIG) ?: return START_NOT_STICKY
                 }
                 startForeground(NOTIFICATION_ID, buildNotification("Connecting..."))
-                serviceScope.launch { startCore(configJson, logFile) }
+                serviceScope.launch { startCore(configJson, logFile, selectedNode) }
+            }
+            ACTION_RELOAD -> {
+                val server = commandServer ?: return START_STICKY
+                val logFile = VpnStateBridge.logFile(this)
+                val rawLinks = intent.getStringExtra(EXTRA_LINKS) ?: SecureStorage.loadLinks(this)
+                val strictTls = intent.getBooleanExtra(EXTRA_STRICT_TLS, SecureStorage.isStrictTlsVerify(this))
+                val selectedNode = intent.getStringExtra(EXTRA_SELECTED_NODE)
+                    ?: SecureStorage.getSelectedNodeTag(this)
+                if (rawLinks.isNotBlank()) {
+                    serviceScope.launch {
+                        runCatching {
+                            val updatedJson = ConfigGenerator.buildConfigFromInput(
+                                rawInput = rawLinks,
+                                strictTlsVerify = strictTls,
+                                logOutputPath = logFile.absolutePath,
+                                selectedNodeTag = selectedNode
+                            )
+                            Libbox.checkConfig(updatedJson)
+                            server.startOrReloadService(updatedJson, OverrideOptions())
+                            val activeLabel = selectedNode ?: "Auto (Fastest)"
+                            appendLog("WARN: Switched active outbound -> $activeLabel")
+                            updateNotification("Connected ($activeLabel)")
+                        }.onFailure {
+                            appendLog("ERROR: Node switch failed: ${it.message}")
+                        }
+                    }
+                }
             }
             ACTION_STOP -> {
                 stopCore()
@@ -103,7 +136,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    private fun startCore(configJson: String, logFile: File) {
+    private fun startCore(configJson: String, logFile: File, selectedNode: String? = null) {
         try {
             runCatching {
                 if (logFile.exists()) logFile.delete()
@@ -111,8 +144,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
 
             runCatching {
-                Os.setenv("GOGC", "20", true)
-                Os.setenv("GOMEMLIMIT", "24MiB", true)
+                Os.setenv("GOGC", "15", true)
+                Os.setenv("GOMEMLIMIT", "16MiB", true)
             }
             Libbox.setup(
                 SetupOptions().apply {
@@ -128,8 +161,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             server.startOrReloadService(configJson, OverrideOptions())
             commandServer = server
             setRunningState(true)
-            appendLog("INFO: Encrypted DoH + sing-box tunnel started (:bg low-RAM mode).")
-            updateNotification("Connected (DoH Encrypted)")
+            val activeLabel = selectedNode ?: "Auto"
+            appendLog("WARN: Tunnel active ($activeLabel | 16MiB cap | system TUN 9000 MTU).")
+            updateNotification("Connected ($activeLabel)")
         } catch (e: Exception) {
             appendLog("FATAL: ${e.message}")
             stopCore()

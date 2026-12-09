@@ -5,6 +5,14 @@ import android.util.Base64
 import kotlinx.serialization.json.*
 import java.net.URLDecoder
 
+data class NodeSummary(
+    val tag: String,
+    val displayName: String,
+    val protocol: String,
+    val server: String,
+    val port: Int
+)
+
 object ConfigGenerator {
 
     private val prettyJson = Json {
@@ -18,7 +26,46 @@ object ConfigGenerator {
      * Parses one or more newline-separated share links (or a Base64 subscription payload)
      * and generates a hardened, official-template-aligned sing-box 1.14+ / 1.15+ Android config.json.
      */
-    fun buildConfigFromInput(rawInput: String, strictTlsVerify: Boolean = true, logOutputPath: String? = null): String {
+    fun extractNodeSummaries(rawInput: String): List<NodeSummary> {
+        val lines = decodeInputLines(rawInput)
+        val summaries = mutableListOf<NodeSummary>()
+        lines.forEachIndexed { index, link ->
+            val uri = runCatching { Uri.parse(link) }.getOrNull() ?: return@forEachIndexed
+            val scheme = uri.scheme?.lowercase() ?: return@forEachIndexed
+            val host = uri.host?.trim('[', ']') ?: return@forEachIndexed
+            val port = if (uri.port != -1) uri.port else return@forEachIndexed
+            val protocol = when (scheme) {
+                "vless" -> "VLESS"
+                "hy2", "hysteria2" -> "HY2"
+                "tuic" -> "TUIC"
+                "trojan" -> "TROJAN"
+                "ss" -> "SS"
+                "anytls" -> "ANYTLS"
+                else -> return@forEachIndexed
+            }
+            val rawFragment = uri.fragment?.takeIf { it.isNotBlank() }?.let {
+                runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
+            } ?: "$scheme-${index + 1}"
+            val tag = "$rawFragment (#${index + 1})"
+            summaries.add(
+                NodeSummary(
+                    tag = tag,
+                    displayName = rawFragment,
+                    protocol = protocol,
+                    server = host,
+                    port = port
+                )
+            )
+        }
+        return summaries
+    }
+
+    fun buildConfigFromInput(
+        rawInput: String,
+        strictTlsVerify: Boolean = true,
+        logOutputPath: String? = null,
+        selectedNodeTag: String? = null
+    ): String {
         val lines = decodeInputLines(rawInput)
         val parsedNodes = mutableListOf<JsonObject>()
         val proxyDomains = linkedSetOf<String>()
@@ -45,6 +92,7 @@ object ConfigGenerator {
                 add(singleNode)
             } else {
                 val nodeTags = parsedNodes.map { it["tag"]!!.jsonPrimitive.content }
+                val effectiveDefault = selectedNodeTag?.takeIf { nodeTags.contains(it) } ?: "auto"
                 add(
                     buildJsonObject {
                         put("type", "selector")
@@ -53,8 +101,8 @@ object ConfigGenerator {
                             add("auto")
                             nodeTags.forEach { add(it) }
                         }
-                        put("default", "auto")
-                        put("interrupt_exist_connections", false)
+                        put("default", effectiveDefault)
+                        put("interrupt_exist_connections", true)
                     }
                 )
                 add(
@@ -83,7 +131,7 @@ object ConfigGenerator {
 
         val rootConfig = buildJsonObject {
             putJsonObject("log") {
-                put("level", "info")
+                put("level", "warn")
                 logOutputPath?.let { put("output", it) }
                 put("timestamp", true)
             }
@@ -91,7 +139,6 @@ object ConfigGenerator {
             putJsonObject("dns") {
                 put("strategy", "ipv4_only")
                 put("client_subnet", "0.0.0.0/0")
-                put("reverse_mapping", true)
                 putJsonArray("servers") {
                     // Bootstrap/direct resolver delegated to Android LocalDNSTransport on physical NIC
                     add(
@@ -205,11 +252,12 @@ object ConfigGenerator {
                     buildJsonObject {
                         put("type", "tun")
                         put("tag", "tun")
+                        put("stack", "system")
                         putJsonArray("address") {
                             add("172.18.0.1/30")
                             add("fdfe:dcba:9876::1/126")
                         }
-                        put("mtu", 1400)
+                        put("mtu", 9000)
                         put("auto_route", true)
                     }
                 )
@@ -314,11 +362,7 @@ object ConfigGenerator {
                 put("final", "proxy")
             }
 
-            putJsonObject("experimental") {
-                putJsonObject("cache_file") {
-                    put("enabled", true)
-                }
-            }
+            // Memory-lean runtime: omit SQLite cache_file and reverse_mapping
         }
 
         return prettyJson.encodeToString(JsonObject.serializer(), rootConfig)
