@@ -16,8 +16,8 @@ import android.net.VpnService
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
-import android.system.Os
 import android.service.quicksettings.TileService
+import android.system.Os
 import com.example.singboxlite.R
 import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.PerAppMode
@@ -29,7 +29,9 @@ import java.io.File
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
@@ -37,7 +39,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
         const val ACTION_RELOAD = "ACTION_RELOAD"
-        const val EXTRA_CONFIG = "EXTRA_CONFIG"
         const val EXTRA_LINKS = "EXTRA_LINKS"
         const val EXTRA_STRICT_TLS = "EXTRA_STRICT_TLS"
         const val EXTRA_SELECTED_NODE = "EXTRA_SELECTED_NODE"
@@ -45,10 +46,43 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         const val EXTRA_PER_APP_PACKAGES = "EXTRA_PER_APP_PACKAGES"
         private const val CHANNEL_ID = "singbox_vpn_channel"
         private const val NOTIFICATION_ID = 1
+
+        fun startIntent(
+            context: Context,
+            links: String,
+            strictTls: Boolean,
+            selectedNode: String?,
+            perAppMode: PerAppMode,
+            perAppPackages: Set<String>
+        ): Intent = Intent(context, BoxVpnService::class.java).apply {
+            action = ACTION_START
+            putExtra(EXTRA_LINKS, links)
+            putExtra(EXTRA_STRICT_TLS, strictTls)
+            putExtra(EXTRA_SELECTED_NODE, selectedNode)
+            putExtra(EXTRA_PER_APP_MODE, perAppMode.name)
+            putStringArrayListExtra(EXTRA_PER_APP_PACKAGES, ArrayList(perAppPackages))
+        }
+
+        fun reloadIntent(
+            context: Context,
+            links: String,
+            strictTls: Boolean,
+            selectedNode: String?
+        ): Intent = Intent(context, BoxVpnService::class.java).apply {
+            action = ACTION_RELOAD
+            putExtra(EXTRA_LINKS, links)
+            putExtra(EXTRA_STRICT_TLS, strictTls)
+            putExtra(EXTRA_SELECTED_NODE, selectedNode)
+        }
+
+        fun stopIntent(context: Context): Intent =
+            Intent(context, BoxVpnService::class.java).apply { action = ACTION_STOP }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val dnsExecutor: ExecutorService = Executors.newFixedThreadPool(2)
+    private val dnsExecutor: ExecutorService = ThreadPoolExecutor(
+        0, 2, 15L, TimeUnit.SECONDS, LinkedBlockingQueue()
+    )
     private var commandServer: CommandServer? = null
     private var tunFd: ParcelFileDescriptor? = null
 
@@ -65,30 +99,26 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         when (intent?.action) {
             ACTION_START -> {
                 val logFile = VpnStateBridge.logFile(this)
-                val rawLinks = intent.getStringExtra(EXTRA_LINKS)
-                val strictTls = intent.getBooleanExtra(EXTRA_STRICT_TLS, true)
+                val rawLinks = intent.getStringExtra(EXTRA_LINKS) ?: SecureStorage.loadLinks(this)
+                val strictTls = intent.getBooleanExtra(EXTRA_STRICT_TLS, SecureStorage.isStrictTlsVerify(this))
                 val selectedNode = intent.getStringExtra(EXTRA_SELECTED_NODE)
                     ?: SecureStorage.getSelectedNodeTag(this)
-                val modeName = intent.getStringExtra(EXTRA_PER_APP_MODE)
-                pendingPerAppMode = if (modeName != null) PerAppMode.fromName(modeName) else null
+                pendingPerAppMode = intent.getStringExtra(EXTRA_PER_APP_MODE)?.let(PerAppMode::fromName)
                 pendingPerAppPackages = intent.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
 
-                val configJson = if (!rawLinks.isNullOrBlank()) {
-                    runCatching {
-                        ConfigGenerator.buildConfigFromInput(
-                            rawInput = rawLinks,
-                            strictTlsVerify = strictTls,
-                            logOutputPath = logFile.absolutePath,
-                            selectedNodeTag = selectedNode
-                        )
-                    }.getOrElse {
-                        appendLog("FATAL: ${it.message}")
-                        stopSelf()
-                        return START_NOT_STICKY
-                    }
-                } else {
-                    intent.getStringExtra(EXTRA_CONFIG) ?: return START_NOT_STICKY
+                val configJson = runCatching {
+                    ConfigGenerator.buildConfigFromInput(
+                        rawInput = rawLinks,
+                        strictTlsVerify = strictTls,
+                        logOutputPath = logFile.absolutePath,
+                        selectedNodeTag = selectedNode
+                    )
+                }.getOrElse {
+                    appendLog("FATAL: ${it.message}")
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
+
                 startForeground(NOTIFICATION_ID, buildNotification("Connecting..."))
                 serviceScope.launch { startCore(configJson, logFile, selectedNode) }
             }
@@ -111,7 +141,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                             Libbox.checkConfig(updatedJson)
                             server.startOrReloadService(updatedJson, OverrideOptions())
                             val activeLabel = selectedNode ?: "Auto (Fastest)"
-                            appendLog("WARN: Switched active outbound -> $activeLabel")
+                            appendLog("INFO: Switched active outbound -> $activeLabel")
                             updateNotification("Connected ($activeLabel)")
                         }.onFailure {
                             appendLog("ERROR: Node switch failed: ${it.message}")
@@ -119,9 +149,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     }
                 }
             }
-            ACTION_STOP -> {
-                stopCore()
-            }
+            ACTION_STOP -> stopCore()
         }
         return START_STICKY
     }
@@ -129,20 +157,16 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun setRunningState(running: Boolean) {
         VpnStateBridge.setRunning(this, running)
         runCatching {
-            TileService.requestListeningState(
-                this,
-                ComponentName(this, BoxTileService::class.java)
-            )
+            TileService.requestListeningState(this, ComponentName(this, BoxTileService::class.java))
         }
     }
 
-    private fun startCore(configJson: String, logFile: File, selectedNode: String? = null) {
+    private fun startCore(configJson: String, logFile: File, selectedNode: String?) {
         try {
             runCatching {
                 if (logFile.exists()) logFile.delete()
                 logFile.createNewFile()
             }
-
             runCatching {
                 Os.setenv("GOGC", "20", true)
                 Os.setenv("GOMEMLIMIT", "24MiB", true)
@@ -185,8 +209,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             stopSelf()
         }
     }
-
-    // --- PlatformInterface ---
 
     override fun openTun(options: TunOptions): Int {
         val builder = Builder()
@@ -248,41 +270,23 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 appendLog("INFO: Per-app routing = All Apps")
             }
             PerAppMode.INCLUDE -> {
-                if (selected.isEmpty()) {
+                val addedCount = selected.count { runCatching { builder.addAllowedApplication(it) }.isSuccess }
+                if (addedCount == 0) {
                     builder.addDisallowedApplication(packageName)
-                    appendLog("WARN: Proxy Selected mode has 0 apps; defaulting to All Apps")
+                    appendLog("WARN: Proxy Selected has 0 valid apps; defaulting to All Apps")
                 } else {
-                    var addedCount = 0
-                    selected.forEach { pkg ->
-                        if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) {
-                            addedCount++
-                        }
-                    }
-                    if (addedCount == 0) {
-                        builder.addDisallowedApplication(packageName)
-                        appendLog("WARN: No valid target packages found; defaulting to All Apps")
-                    } else {
-                        appendLog("INFO: Per-app routing = Proxy Only ($addedCount apps)")
-                    }
+                    appendLog("INFO: Per-app routing = Proxy Only ($addedCount apps)")
                 }
             }
             PerAppMode.EXCLUDE -> {
                 builder.addDisallowedApplication(packageName)
-                var excludedCount = 0
-                selected.forEach { pkg ->
-                    if (runCatching { builder.addDisallowedApplication(pkg) }.isSuccess) {
-                        excludedCount++
-                    }
-                }
+                val excludedCount = selected.count { runCatching { builder.addDisallowedApplication(it) }.isSuccess }
                 appendLog("INFO: Per-app routing = Bypass ($excludedCount apps)")
             }
         }
     }
 
-    override fun autoDetectInterfaceControl(fd: Int) {
-        protect(fd)
-    }
-
+    override fun autoDetectInterfaceControl(fd: Int) { protect(fd) }
     override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
 
     override fun findConnectionOwner(
@@ -296,7 +300,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         interfaceListener = listener
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-
         pushCurrentUnderlyingNetwork(cm, listener)
 
         val request = NetworkRequest.Builder()
@@ -305,28 +308,13 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             .build()
 
         val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                reportNetwork(cm, network, listener)
-            }
-
-            override fun onCapabilitiesChanged(
-                network: Network,
-                networkCapabilities: NetworkCapabilities
-            ) {
-                reportNetwork(cm, network, listener, networkCapabilities)
-            }
-
-            override fun onLinkPropertiesChanged(
-                network: Network,
-                linkProperties: LinkProperties
-            ) {
-                reportNetwork(cm, network, listener, linkProperties = linkProperties)
-            }
-
+            override fun onAvailable(network: Network) = reportNetwork(cm, network, listener)
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                reportNetwork(cm, network, listener, caps)
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) =
+                reportNetwork(cm, network, listener, linkProperties = lp)
             override fun onLost(network: Network) {
-                if (activeUnderlyingNetwork == network) {
-                    activeUnderlyingNetwork = null
-                }
+                if (activeUnderlyingNetwork == network) activeUnderlyingNetwork = null
                 pushCurrentUnderlyingNetwork(cm, listener)
             }
         }
@@ -350,36 +338,29 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun unregisterDefaultNetworkCallback() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        defaultNetworkCallback?.let { cb ->
-            runCatching { cm?.unregisterNetworkCallback(cb) }
-        }
+        defaultNetworkCallback?.let { cb -> runCatching { cm?.unregisterNetworkCallback(cb) } }
         defaultNetworkCallback = null
         activeUnderlyingNetwork = null
         lastReportedInterface = ""
     }
 
-    private fun pushCurrentUnderlyingNetwork(
-        cm: ConnectivityManager,
-        listener: InterfaceUpdateListener
-    ) {
+    private fun ConnectivityManager.isPhysicalInternet(network: Network?): NetworkCapabilities? {
+        val caps = network?.let(::getNetworkCapabilities) ?: return null
+        return caps.takeIf {
+            it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        }
+    }
+
+    private fun pushCurrentUnderlyingNetwork(cm: ConnectivityManager, listener: InterfaceUpdateListener) {
         val active = cm.activeNetwork
-        val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
-        if (active != null && activeCaps != null &&
-            activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-        ) {
-            reportNetwork(cm, active, listener, activeCaps)
+        cm.isPhysicalInternet(active)?.let { caps ->
+            reportNetwork(cm, active!!, listener, caps)
             return
         }
 
         @Suppress("DEPRECATION")
-        val fallback = cm.allNetworks.firstOrNull { net ->
-            val caps = cm.getNetworkCapabilities(net)
-            caps != null &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-        }
-
+        val fallback = cm.allNetworks.firstOrNull { cm.isPhysicalInternet(it) != null }
         if (fallback != null) {
             reportNetwork(cm, fallback, listener)
         } else {
@@ -406,11 +387,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (ifIndex < 0) return
 
         val isExpensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        val isConstrained = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val isConstrained = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
             !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)
-        } else {
-            false
-        }
 
         runCatching {
             listener.updateDefaultInterface(ifName, ifIndex, isExpensive, isConstrained)
@@ -426,12 +404,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         override fun lookup(ctx: ExchangeContext, network: String, domain: String) {
             try {
-                val net = activeUnderlyingNetwork
-                val addresses = if (net != null) {
-                    net.getAllByName(domain)
-                } else {
-                    InetAddress.getAllByName(domain)
-                }
+                val addresses = activeUnderlyingNetwork?.getAllByName(domain) ?: InetAddress.getAllByName(domain)
                 ctx.success(addresses.mapNotNull { it.hostAddress }.joinToString("\n"))
             } catch (_: Exception) {
                 ctx.errorCode(3)
@@ -443,11 +416,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 ctx.errorCode(3)
                 return
             }
-            val net = activeUnderlyingNetwork
             val signal = CancellationSignal()
             ctx.onCancel { signal.cancel() }
             DnsResolver.getInstance().rawQuery(
-                net,
+                activeUnderlyingNetwork,
                 message,
                 DnsResolver.FLAG_EMPTY,
                 dnsExecutor,
@@ -456,7 +428,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     override fun onAnswer(answer: ByteArray, rcode: Int) {
                         if (rcode == 0) ctx.rawSuccess(answer) else ctx.errorCode(rcode)
                     }
-
                     override fun onError(error: DnsResolver.DnsException) {
                         ctx.errorCode(3)
                     }
@@ -470,51 +441,37 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun getInterfaces(): NetworkInterfaceIterator {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val libboxInterfaces = mutableListOf<io.nekohasekai.libbox.NetworkInterface>()
-
         @Suppress("DEPRECATION")
-        val networks = cm.allNetworks
-        for (network in networks) {
-            val caps = cm.getNetworkCapabilities(network) ?: continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
-                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            ) continue
-
-            val lp = cm.getLinkProperties(network) ?: continue
-            val ifName = lp.interfaceName ?: continue
-            val sysIf = runCatching { NetworkInterface.getByName(ifName) }.getOrNull() ?: continue
-            if (!sysIf.isUp || sysIf.isLoopback) continue
+        val libboxInterfaces = cm.allNetworks.mapNotNull { network ->
+            val caps = cm.isPhysicalInternet(network) ?: return@mapNotNull null
+            val lp = cm.getLinkProperties(network) ?: return@mapNotNull null
+            val ifName = lp.interfaceName ?: return@mapNotNull null
+            val sysIf = runCatching { NetworkInterface.getByName(ifName) }.getOrNull() ?: return@mapNotNull null
+            if (!sysIf.isUp || sysIf.isLoopback) return@mapNotNull null
 
             val cidrList = lp.linkAddresses.mapNotNull { linkAddr ->
                 val hostAddr = linkAddr.address?.hostAddress?.substringBefore('%') ?: return@mapNotNull null
                 "$hostAddr/${linkAddr.prefixLength}"
-            }
-            if (cidrList.isEmpty()) continue
+            }.ifEmpty { return@mapNotNull null }
 
             val dnsList = lp.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') }
+            val flags = 1 or (if (sysIf.supportsMulticast()) 16 else 0) or (if (sysIf.isPointToPoint) 8 else 2)
 
-            var flags = 1 // net.FlagUp
-            if (sysIf.supportsMulticast()) flags = flags or 16 // net.FlagMulticast
-            flags = if (sysIf.isPointToPoint) flags or 8 else flags or 2 // FlagPointToPoint / FlagBroadcast
-
-            val ifaceType = when {
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Libbox.InterfaceTypeWIFI
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Libbox.InterfaceTypeCellular
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Libbox.InterfaceTypeEthernet
-                else -> Libbox.InterfaceTypeOther
-            }
-
-            val boxIf = io.nekohasekai.libbox.NetworkInterface().apply {
+            io.nekohasekai.libbox.NetworkInterface().apply {
                 name = ifName
                 index = sysIf.index
                 mtu = runCatching { sysIf.mtu }.getOrDefault(1500).takeIf { it > 0 } ?: 1500
-                type = ifaceType
+                type = when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Libbox.InterfaceTypeWIFI
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Libbox.InterfaceTypeCellular
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Libbox.InterfaceTypeEthernet
+                    else -> Libbox.InterfaceTypeOther
+                }
                 this.flags = flags
                 addresses = stringIteratorOf(cidrList)
                 dnsServer = stringIteratorOf(dnsList)
                 metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
             }
-            libboxInterfaces.add(boxIf)
         }
 
         val iterator = libboxInterfaces.iterator()
@@ -542,50 +499,29 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
     override fun cancelNotification(identifier: String, typeID: Int) {}
     override fun checkPlatformShell() {}
-
     override fun usePlatformAutoRedirect(): Boolean = false
-    override fun createAutoRedirect(
-        options: ByteArray?,
-        handler: AutoRedirectHandler?
-    ): AutoRedirectSession? = null
-
+    override fun createAutoRedirect(options: ByteArray?, handler: AutoRedirectHandler?): AutoRedirectSession? = null
     override fun usePlatformBridge(): Boolean = false
     override fun createBridge(options: BridgeOptions?): BridgeSession? = null
-
     override fun usePlatformShell(): Boolean = false
     override fun openShellSession(
-        user: PlatformUser?,
-        command: String?,
-        env: StringIterator?,
-        workingDir: String?,
-        rows: Int,
-        cols: Int
+        user: PlatformUser?, command: String?, env: StringIterator?, workingDir: String?, rows: Int, cols: Int
     ): ShellSession? = null
     override fun lookupUser(userName: String?): PlatformUser? = null
     override fun lookupSFTPServer(): String = ""
     override fun readSystemSSHHostKey(): String = ""
-
     override fun registerMyInterface(name: String?) {}
     override fun tailscaleHostname(): String = ""
 
-    // --- CommandServerHandler ---
-
-    override fun serviceStop() {
-        stopCore()
-    }
-
+    override fun serviceStop() = stopCore()
     override fun serviceReload() {}
     override fun getSystemProxyStatus(): SystemProxyStatus? = null
     override fun setSystemProxyEnabled(isEnabled: Boolean) {}
     override fun connectSSHAgent(): Int = -1
     override fun triggerNativeCrash() {}
-    override fun writeDebugMessage(message: String) {
-        appendLog(message)
-    }
+    override fun writeDebugMessage(message: String) = appendLog(message)
 
-    private fun appendLog(line: String) {
-        VpnStateBridge.appendSanitizedLog(this, line)
-    }
+    private fun appendLog(line: String) = VpnStateBridge.appendSanitizedLog(this, line)
 
     private fun buildNotification(status: String): Notification {
         val manager = getSystemService(NotificationManager::class.java)

@@ -34,11 +34,12 @@ object VpnStateBridge {
             File(context.filesDir, STATE_FILE_NAME).writeText(if (running) "1" else "0")
         }
         runCatching {
-            val intent = Intent(ACTION_VPN_STATE_CHANGED).apply {
-                setPackage(context.packageName)
-                putExtra(EXTRA_RUNNING, running)
-            }
-            context.sendBroadcast(intent)
+            context.sendBroadcast(
+                Intent(ACTION_VPN_STATE_CHANGED).apply {
+                    setPackage(context.packageName)
+                    putExtra(EXTRA_RUNNING, running)
+                }
+            )
         }
     }
 
@@ -49,12 +50,11 @@ object VpnStateBridge {
         if (!stateFlag) return false
 
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return stateFlag
+            ?: return true
         @Suppress("DEPRECATION")
-        val hasVpnTransport = cm.allNetworks.any { net ->
+        return cm.allNetworks.any { net ->
             cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         }
-        return hasVpnTransport || stateFlag
     }
 
     @Synchronized

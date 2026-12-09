@@ -22,79 +22,84 @@ object SecureStorage {
     private const val IV_LENGTH_BYTES = 12
     private const val TAG_LENGTH_BITS = 128
 
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
+        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
 
         val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        keyGen.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
         )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        keyGen.init(spec)
         return keyGen.generateKey()
     }
 
     fun saveLinks(context: Context, rawLinks: String) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val trimmed = rawLinks.trim()
         if (trimmed.isEmpty()) {
             wipeLinks(context)
             return
         }
 
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+            init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        }
         val iv = cipher.iv
         val ciphertext = cipher.doFinal(trimmed.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(iv.size + ciphertext.size).apply {
+            System.arraycopy(iv, 0, this, 0, iv.size)
+            System.arraycopy(ciphertext, 0, this, iv.size, ciphertext.size)
+        }
 
-        val combined = ByteArray(iv.size + ciphertext.size)
-        System.arraycopy(iv, 0, combined, 0, iv.size)
-        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
-        val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
-
-        prefs.edit()
-            .putString(KEY_ENCRYPTED_LINKS, encoded)
+        prefs(context).edit()
+            .putString(KEY_ENCRYPTED_LINKS, Base64.encodeToString(combined, Base64.NO_WRAP))
             .remove(LEGACY_PLAINTEXT_KEY)
             .apply()
     }
 
     fun loadLinks(context: Context): String {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-        // Automatically migrate and scrub any legacy plaintext links if present
-        val legacy = prefs.getString(LEGACY_PLAINTEXT_KEY, null)
+        val p = prefs(context)
+        val legacy = p.getString(LEGACY_PLAINTEXT_KEY, null)
         if (!legacy.isNullOrBlank()) {
             saveLinks(context, legacy)
             return legacy
         }
 
-        val encoded = prefs.getString(KEY_ENCRYPTED_LINKS, null) ?: return ""
+        val encoded = p.getString(KEY_ENCRYPTED_LINKS, null) ?: return ""
         return runCatching {
             val combined = Base64.decode(encoded, Base64.NO_WRAP)
             if (combined.size <= IV_LENGTH_BYTES) return ""
-            val iv = combined.copyOfRange(0, IV_LENGTH_BYTES)
-            val ciphertext = combined.copyOfRange(IV_LENGTH_BYTES, combined.size)
-
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(TAG_LENGTH_BITS, iv))
-            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+            val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+                init(
+                    Cipher.DECRYPT_MODE,
+                    getOrCreateKey(),
+                    GCMParameterSpec(TAG_LENGTH_BITS, combined, 0, IV_LENGTH_BYTES)
+                )
+            }
+            String(cipher.doFinal(combined, IV_LENGTH_BYTES, combined.size - IV_LENGTH_BYTES), Charsets.UTF_8)
         }.getOrElse {
             wipeLinks(context)
             ""
         }
     }
 
-    fun hasSavedLinks(context: Context): Boolean = loadLinks(context).isNotBlank()
+    fun hasSavedLinks(context: Context): Boolean {
+        val p = prefs(context)
+        return !p.getString(KEY_ENCRYPTED_LINKS, null).isNullOrBlank() ||
+            !p.getString(LEGACY_PLAINTEXT_KEY, null).isNullOrBlank()
+    }
 
     fun wipeLinks(context: Context) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
+        prefs(context).edit()
             .remove(KEY_ENCRYPTED_LINKS)
             .remove(LEGACY_PLAINTEXT_KEY)
             .remove(KEY_SELECTED_NODE)
@@ -102,28 +107,18 @@ object SecureStorage {
     }
 
     fun getSelectedNodeTag(context: Context): String? =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_SELECTED_NODE, null)
-            ?.takeIf { it.isNotBlank() }
+        prefs(context).getString(KEY_SELECTED_NODE, null)?.takeIf { it.isNotBlank() }
 
     fun setSelectedNodeTag(context: Context, tag: String?) {
-        val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-        if (tag.isNullOrBlank()) {
-            editor.remove(KEY_SELECTED_NODE)
-        } else {
-            editor.putString(KEY_SELECTED_NODE, tag)
-        }
-        editor.commit()
+        prefs(context).edit().apply {
+            if (tag.isNullOrBlank()) remove(KEY_SELECTED_NODE) else putString(KEY_SELECTED_NODE, tag)
+        }.commit()
     }
 
     fun isStrictTlsVerify(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_STRICT_TLS, true)
+        prefs(context).getBoolean(KEY_STRICT_TLS, true)
 
     fun setStrictTlsVerify(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_STRICT_TLS, enabled)
-            .apply()
+        prefs(context).edit().putBoolean(KEY_STRICT_TLS, enabled).apply()
     }
 }

@@ -60,10 +60,11 @@ import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 import java.net.Socket
 
+private data class BannerMessage(val text: String, val isError: Boolean = false)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Block screenshots, screen recording, and Recents app-switcher previews
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
@@ -82,9 +83,7 @@ private suspend fun measureTcpPingMs(host: String, port: Int, timeoutMs: Int = 3
     withContext(Dispatchers.IO) {
         runCatching {
             val start = SystemClock.elapsedRealtime()
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(host, port), timeoutMs)
-            }
+            Socket().use { it.connect(InetSocketAddress(host, port), timeoutMs) }
             (SystemClock.elapsedRealtime() - start).toInt().coerceAtLeast(1)
         }.getOrDefault(-1)
     }
@@ -98,8 +97,9 @@ fun SingBoxScreen() {
     var shareInput by remember { mutableStateOf(SecureStorage.loadLinks(context)) }
     var strictTlsVerify by remember { mutableStateOf(SecureStorage.isStrictTlsVerify(context)) }
     var selectedNodeTag by remember { mutableStateOf(SecureStorage.getSelectedNodeTag(context)) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-    var statusBanner by remember { mutableStateOf<String?>("Security: DoH TLS 1.3 + AES-256 Keystore + Anti-Leak Active") }
+    var banner by remember {
+        mutableStateOf(BannerMessage("Security: DoH TLS 1.3 + AES-256 Keystore + Anti-Leak Active"))
+    }
 
     var perAppMode by remember { mutableStateOf(PerAppPrefs.getMode(context)) }
     var selectedPackages by remember { mutableStateOf(PerAppPrefs.getSelectedPackages(context)) }
@@ -116,8 +116,7 @@ fun SingBoxScreen() {
     var isPingingAll by remember { mutableStateOf(false) }
 
     LaunchedEffect(parsedNodes) {
-        val validTags = parsedNodes.map { it.tag }.toSet()
-        if (selectedNodeTag != null && !validTags.contains(selectedNodeTag)) {
+        if (selectedNodeTag != null && parsedNodes.none { it.tag == selectedNodeTag }) {
             selectedNodeTag = null
             SecureStorage.setSelectedNodeTag(context, null)
         }
@@ -144,9 +143,7 @@ fun SingBoxScreen() {
             IntentFilter(VpnStateBridge.ACTION_VPN_STATE_CHANGED),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
-        onDispose {
-            runCatching { context.unregisterReceiver(receiver) }
-        }
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
     LaunchedEffect(isForeground) {
@@ -167,55 +164,19 @@ fun SingBoxScreen() {
         }
     }
 
-    fun launchVpnService(configJson: String) {
+    fun startTunnel() {
         SecureStorage.saveLinks(context, shareInput)
         SecureStorage.setSelectedNodeTag(context, selectedNodeTag)
-        val intent = Intent(context, BoxVpnService::class.java).apply {
-            action = BoxVpnService.ACTION_START
-            putExtra(BoxVpnService.EXTRA_CONFIG, configJson)
-            putExtra(BoxVpnService.EXTRA_LINKS, shareInput)
-            putExtra(BoxVpnService.EXTRA_STRICT_TLS, strictTlsVerify)
-            putExtra(BoxVpnService.EXTRA_SELECTED_NODE, selectedNodeTag)
-            putExtra(BoxVpnService.EXTRA_PER_APP_MODE, perAppMode.name)
-            putStringArrayListExtra(BoxVpnService.EXTRA_PER_APP_PACKAGES, ArrayList(selectedPackages))
-        }
-        context.startForegroundService(intent)
-    }
-
-    fun selectNode(tag: String?) {
-        selectedNodeTag = tag
-        SecureStorage.setSelectedNodeTag(context, tag)
-        val label = tag ?: "Auto (Fastest)"
-        if (isRunning && shareInput.isNotBlank()) {
-            SecureStorage.saveLinks(context, shareInput)
-            context.startService(
-                Intent(context, BoxVpnService::class.java).apply {
-                    action = BoxVpnService.ACTION_RELOAD
-                    putExtra(BoxVpnService.EXTRA_LINKS, shareInput)
-                    putExtra(BoxVpnService.EXTRA_STRICT_TLS, strictTlsVerify)
-                    putExtra(BoxVpnService.EXTRA_SELECTED_NODE, tag)
-                }
+        context.startForegroundService(
+            BoxVpnService.startIntent(
+                context = context,
+                links = shareInput,
+                strictTls = strictTlsVerify,
+                selectedNode = selectedNodeTag,
+                perAppMode = perAppMode,
+                perAppPackages = selectedPackages
             )
-            statusBanner = "Hot-switched active node -> $label"
-        } else {
-            statusBanner = "Selected outbound: $label"
-        }
-    }
-
-    fun pingAllNodes() {
-        if (parsedNodes.isEmpty() || isPingingAll) return
-        scope.launch {
-            isPingingAll = true
-            val results = coroutineScope {
-                parsedNodes.map { node ->
-                    async {
-                        node.tag to measureTcpPingMs(node.server, node.port)
-                    }
-                }.awaitAll()
-            }
-            latencyMap = latencyMap + results.toMap()
-            isPingingAll = false
-        }
+        )
     }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
@@ -229,8 +190,56 @@ fun SingBoxScreen() {
                     selectedNodeTag = selectedNodeTag
                 )
             }
-                .onSuccess { launchVpnService(it) }
-                .onFailure { errorMessage = it.message }
+                .onSuccess { startTunnel() }
+                .onFailure { banner = BannerMessage(it.message ?: "Invalid configuration", isError = true) }
+        }
+    }
+
+    fun connectWithValidation() {
+        runCatching {
+            ConfigGenerator.buildConfigFromInput(
+                rawInput = shareInput,
+                strictTlsVerify = strictTlsVerify,
+                selectedNodeTag = selectedNodeTag
+            )
+        }.onSuccess {
+            val prepareIntent = VpnService.prepare(context)
+            if (prepareIntent != null) {
+                vpnPermissionLauncher.launch(prepareIntent)
+            } else {
+                startTunnel()
+            }
+        }.onFailure {
+            banner = BannerMessage(it.message ?: "Invalid share link", isError = true)
+        }
+    }
+
+    fun selectNode(tag: String?) {
+        selectedNodeTag = tag
+        SecureStorage.setSelectedNodeTag(context, tag)
+        val label = tag ?: "Auto (Fastest)"
+        if (isRunning && shareInput.isNotBlank()) {
+            SecureStorage.saveLinks(context, shareInput)
+            context.startService(
+                BoxVpnService.reloadIntent(context, shareInput, strictTlsVerify, tag)
+            )
+            banner = BannerMessage("Hot-switched active node -> $label")
+        } else {
+            banner = BannerMessage("Selected outbound: $label")
+        }
+    }
+
+    fun pingAllNodes() {
+        if (parsedNodes.isEmpty() || isPingingAll) return
+        scope.launch {
+            isPingingAll = true
+            val results = coroutineScope {
+                parsedNodes.map { node ->
+                    async { node.tag to measureTcpPingMs(node.server, node.port) }
+                }.awaitAll()
+            }
+            latencyMap = latencyMap + results
+            isPingingAll = false
         }
     }
 
@@ -246,27 +255,16 @@ fun SingBoxScreen() {
                 showPerAppDialog = false
 
                 if (isRunning && shareInput.isNotBlank()) {
-                    runCatching {
-                        ConfigGenerator.buildConfigFromInput(
-                            rawInput = shareInput,
-                            strictTlsVerify = strictTlsVerify,
-                            selectedNodeTag = selectedNodeTag
-                        )
+                    scope.launch {
+                        context.startService(BoxVpnService.stopIntent(context))
+                        delay(400)
+                        connectWithValidation()
+                        banner = BannerMessage("Per-app routing updated and tunnel restarted.")
                     }
-                        .onSuccess { configJson ->
-                            scope.launch {
-                                context.startService(
-                                    Intent(context, BoxVpnService::class.java).apply {
-                                        action = BoxVpnService.ACTION_STOP
-                                    }
-                                )
-                                delay(400)
-                                launchVpnService(configJson)
-                                statusBanner = "Per-app routing updated and tunnel restarted."
-                            }
-                        }
                 } else {
-                    statusBanner = "Per-app routing saved (${PerAppPrefs.summaryText(newMode, newSelected.size)})."
+                    banner = BannerMessage(
+                        "Per-app routing saved (${PerAppPrefs.summaryText(newMode, newSelected.size)})."
+                    )
                 }
             }
         )
@@ -286,7 +284,10 @@ fun SingBoxScreen() {
         item {
             OutlinedTextField(
                 value = shareInput,
-                onValueChange = { shareInput = it; errorMessage = null },
+                onValueChange = {
+                    shareInput = it
+                    if (banner.isError) banner = BannerMessage("")
+                },
                 label = { Text("Share link(s) or Base64 subscription") },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -294,21 +295,11 @@ fun SingBoxScreen() {
             )
         }
 
-        if (errorMessage != null) {
+        if (banner.text.isNotEmpty()) {
             item {
                 Text(
-                    text = errorMessage!!,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
-        }
-
-        if (statusBanner != null) {
-            item {
-                Text(
-                    text = statusBanner!!,
-                    color = MaterialTheme.colorScheme.primary,
+                    text = banner.text,
+                    color = if (banner.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                     style = MaterialTheme.typography.bodySmall
                 )
             }
@@ -329,11 +320,10 @@ fun SingBoxScreen() {
                     onCheckedChange = { checked ->
                         strictTlsVerify = checked
                         SecureStorage.setStrictTlsVerify(context, checked)
-                        statusBanner = if (checked) {
-                            "Strict TLS verification enabled (blocks self-signed MITM)."
-                        } else {
-                            "Strict TLS verification relaxed (honors link insecure=1)."
-                        }
+                        banner = BannerMessage(
+                            if (checked) "Strict TLS verification enabled (blocks self-signed MITM)."
+                            else "Strict TLS verification relaxed (honors link insecure=1)."
+                        )
                     }
                 )
             }
@@ -343,26 +333,9 @@ fun SingBoxScreen() {
             Button(
                 onClick = {
                     if (isRunning) {
-                        context.startService(Intent(context, BoxVpnService::class.java).apply {
-                            action = BoxVpnService.ACTION_STOP
-                        })
+                        context.startService(BoxVpnService.stopIntent(context))
                     } else {
-                        runCatching {
-                            ConfigGenerator.buildConfigFromInput(
-                                rawInput = shareInput,
-                                strictTlsVerify = strictTlsVerify,
-                                selectedNodeTag = selectedNodeTag
-                            )
-                        }
-                            .onSuccess { configJson ->
-                                val prepareIntent = VpnService.prepare(context)
-                                if (prepareIntent != null) {
-                                    vpnPermissionLauncher.launch(prepareIntent)
-                                } else {
-                                    launchVpnService(configJson)
-                                }
-                            }
-                            .onFailure { errorMessage = it.message }
+                        connectWithValidation()
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
@@ -372,98 +345,38 @@ fun SingBoxScreen() {
         }
 
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = { showPerAppDialog = true },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(
-                        text = "Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+            ActionButtonRow(
+                leftLabel = "Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}",
+                onLeftClick = { showPerAppDialog = true },
+                rightLabel = "Status Bar Tile",
+                onRightClick = {
+                    requestQuickSettingsTile(context) { msg -> banner = BannerMessage(msg) }
                 }
-
-                OutlinedButton(
-                    onClick = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            val statusBarManager = context.getSystemService(StatusBarManager::class.java)
-                            statusBarManager?.requestAddTileService(
-                                ComponentName(context, BoxTileService::class.java),
-                                "sing-box VPN",
-                                Icon.createWithResource(context, R.drawable.ic_vpn_tile),
-                                context.mainExecutor
-                            ) { resultCode ->
-                                statusBanner = when (resultCode) {
-                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
-                                        "Added 'sing-box VPN' to Quick Settings."
-                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
-                                        "'sing-box VPN' is already in Quick Settings."
-                                    else ->
-                                        "Pull down status bar, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings."
-                                }
-                            }
-                        } else {
-                            statusBanner =
-                                "Pull down status bar twice, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings."
-                        }
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(
-                        text = "Status Bar Tile",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
+            )
         }
 
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        runCatching {
-                            context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
-                        }.onFailure {
-                            statusBanner = "Open Android Settings > Network & Internet > VPN to enable Always-on & Block without VPN."
+            ActionButtonRow(
+                leftLabel = "Kill-Switch Settings",
+                onLeftClick = {
+                    runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
+                        .onFailure {
+                            banner = BannerMessage(
+                                "Open Android Settings > Network & Internet > VPN to enable Always-on & Block without VPN."
+                            )
                         }
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(
-                        text = "Kill-Switch Settings",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                },
+                rightLabel = "Wipe Secrets",
+                onRightClick = {
+                    SecureStorage.wipeLinks(context)
+                    shareInput = ""
+                    selectedNodeTag = null
+                    latencyMap = emptyMap()
+                    VpnStateBridge.clearLogs(context)
+                    logs = emptyList()
+                    banner = BannerMessage("Encrypted credentials and logs wiped from device.")
                 }
-
-                OutlinedButton(
-                    onClick = {
-                        SecureStorage.wipeLinks(context)
-                        shareInput = ""
-                        selectedNodeTag = null
-                        latencyMap = emptyMap()
-                        errorMessage = null
-                        VpnStateBridge.clearLogs(context)
-                        logs = emptyList()
-                        statusBanner = "Encrypted credentials and logs wiped from device."
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(
-                        text = "Wipe Secrets",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
+            )
         }
 
         if (parsedNodes.isNotEmpty()) {
@@ -479,10 +392,7 @@ fun SingBoxScreen() {
                         text = "Nodes (${parsedNodes.size})",
                         style = MaterialTheme.typography.titleMedium
                     )
-                    TextButton(
-                        onClick = { pingAllNodes() },
-                        enabled = !isPingingAll
-                    ) {
+                    TextButton(onClick = ::pingAllNodes, enabled = !isPingingAll) {
                         Text(if (isPingingAll) "Pinging..." else "Ping All")
                     }
                 }
@@ -490,66 +400,23 @@ fun SingBoxScreen() {
 
             if (parsedNodes.size > 1) {
                 item(key = "node_auto") {
-                    val isAutoSelected = selectedNodeTag == null
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { selectNode(null) },
-                        shape = MaterialTheme.shapes.medium,
-                        tonalElevation = if (isAutoSelected) 4.dp else 1.dp,
-                        border = BorderStroke(
-                            width = if (isAutoSelected) 1.5.dp else 1.dp,
-                            color = if (isAutoSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Auto (Lowest Latency)",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "urltest probes every 3m and picks fastest node",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (isAutoSelected) {
-                                Text(
-                                    text = "ACTIVE",
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
+                    AutoNodeCard(
+                        isSelected = selectedNodeTag == null,
+                        onSelect = { selectNode(null) }
+                    )
                 }
             }
 
             items(parsedNodes, key = { it.tag }) { node ->
-                val isSelected = if (parsedNodes.size == 1) true else selectedNodeTag == node.tag
-                val pingMs = latencyMap[node.tag]
+                val isSelected = parsedNodes.size == 1 || selectedNodeTag == node.tag
                 NodeCardItem(
                     node = node,
                     isSelected = isSelected,
-                    pingMs = pingMs,
-                    onSelect = {
-                        if (parsedNodes.size > 1) {
-                            selectNode(node.tag)
-                        }
-                    },
+                    pingMs = latencyMap[node.tag],
+                    onSelect = { if (parsedNodes.size > 1) selectNode(node.tag) },
                     onPing = {
                         scope.launch {
-                            val ms = measureTcpPingMs(node.server, node.port)
-                            latencyMap = latencyMap + (node.tag to ms)
+                            latencyMap = latencyMap + (node.tag to measureTcpPingMs(node.server, node.port))
                         }
                     }
                 )
@@ -571,6 +438,94 @@ fun SingBoxScreen() {
                 fontSize = 12.sp,
                 modifier = Modifier.padding(vertical = 1.dp)
             )
+        }
+    }
+}
+
+private fun requestQuickSettingsTile(context: Context, onStatus: (String) -> Unit) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        context.getSystemService(StatusBarManager::class.java)?.requestAddTileService(
+            ComponentName(context, BoxTileService::class.java),
+            "sing-box VPN",
+            Icon.createWithResource(context, R.drawable.ic_vpn_tile),
+            context.mainExecutor
+        ) { resultCode ->
+            onStatus(
+                when (resultCode) {
+                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                        "Added 'sing-box VPN' to Quick Settings."
+                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                        "'sing-box VPN' is already in Quick Settings."
+                    else ->
+                        "Pull down status bar, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings."
+                }
+            )
+        }
+    } else {
+        onStatus("Pull down status bar twice, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings.")
+    }
+}
+
+@Composable
+private fun ActionButtonRow(
+    leftLabel: String,
+    onLeftClick: () -> Unit,
+    rightLabel: String,
+    onRightClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        OutlinedButton(onClick = onLeftClick, modifier = Modifier.weight(1f)) {
+            Text(text = leftLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        OutlinedButton(onClick = onRightClick, modifier = Modifier.weight(1f)) {
+            Text(text = rightLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun AutoNodeCard(isSelected: Boolean, onSelect: () -> Unit) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSelect),
+        shape = MaterialTheme.shapes.medium,
+        tonalElevation = if (isSelected) 4.dp else 1.dp,
+        border = BorderStroke(
+            width = if (isSelected) 1.5.dp else 1.dp,
+            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Auto (Lowest Latency)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "urltest probes every 3m and picks fastest node",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (isSelected) {
+                Text(
+                    text = "ACTIVE",
+                    color = MaterialTheme.colorScheme.primary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }
@@ -599,7 +554,7 @@ private fun NodeCardItem(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onSelect() },
+            .clickable(onClick = onSelect),
         shape = MaterialTheme.shapes.medium,
         tonalElevation = if (isSelected) 4.dp else 1.dp,
         border = BorderStroke(
@@ -675,9 +630,7 @@ fun PerAppRoutingDialog(
     var isLoading by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
-        installedApps = withContext(Dispatchers.IO) {
-            PerAppPrefs.loadInstalledApps(context)
-        }
+        installedApps = withContext(Dispatchers.IO) { PerAppPrefs.loadInstalledApps(context) }
         isLoading = false
     }
 
@@ -721,13 +674,7 @@ fun PerAppRoutingDialog(
                         FilterChip(
                             selected = mode == option,
                             onClick = { mode = option },
-                            label = {
-                                Text(
-                                    text = option.label,
-                                    fontSize = 12.sp,
-                                    maxLines = 1
-                                )
-                            },
+                            label = { Text(option.label, fontSize = 12.sp, maxLines = 1) },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -747,7 +694,6 @@ fun PerAppRoutingDialog(
 
                 if (mode != PerAppMode.ALL) {
                     Spacer(Modifier.height(10.dp))
-
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
@@ -764,17 +710,11 @@ fun PerAppRoutingDialog(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(
-                                checked = showSystemApps,
-                                onCheckedChange = { showSystemApps = it }
-                            )
+                            Checkbox(checked = showSystemApps, onCheckedChange = { showSystemApps = it })
                             Text("System apps", style = MaterialTheme.typography.bodySmall)
                         }
-
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = {
-                                selected = selected + filteredApps.map { it.packageName }
-                            }) {
+                            TextButton(onClick = { selected = selected + filteredApps.map { it.packageName } }) {
                                 Text("Select Shown")
                             }
                             TextButton(onClick = { selected = emptySet() }) {
@@ -804,11 +744,7 @@ fun PerAppRoutingDialog(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            selected = if (checked) {
-                                                selected - app.packageName
-                                            } else {
-                                                selected + app.packageName
-                                            }
+                                            selected = if (checked) selected - app.packageName else selected + app.packageName
                                         }
                                         .padding(vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically
@@ -816,11 +752,7 @@ fun PerAppRoutingDialog(
                                     Checkbox(
                                         checked = checked,
                                         onCheckedChange = { isChecked ->
-                                            selected = if (isChecked) {
-                                                selected + app.packageName
-                                            } else {
-                                                selected - app.packageName
-                                            }
+                                            selected = if (isChecked) selected + app.packageName else selected - app.packageName
                                         }
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
@@ -852,13 +784,9 @@ fun PerAppRoutingDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    TextButton(onClick = onDismiss) {
-                        Text("Cancel")
-                    }
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
                     Spacer(Modifier.width(8.dp))
-                    Button(onClick = { onSave(mode, selected) }) {
-                        Text("Save")
-                    }
+                    Button(onClick = { onSave(mode, selected) }) { Text("Save") }
                 }
             }
         }

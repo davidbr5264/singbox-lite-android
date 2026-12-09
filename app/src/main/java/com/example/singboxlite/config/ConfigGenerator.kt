@@ -13,52 +13,40 @@ data class NodeSummary(
     val port: Int
 )
 
+private data class ParsedNode(
+    val summary: NodeSummary,
+    val outbound: JsonObject,
+    val domainHost: String?
+)
+
 object ConfigGenerator {
 
-    private val prettyJson = Json {
-        prettyPrint = true
+    private val compactJson = Json {
+        prettyPrint = false
         encodeDefaults = true
     }
 
     private val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
-    /**
-     * Parses one or more newline-separated share links (or a Base64 subscription payload)
-     * and generates a hardened, official-template-aligned sing-box 1.14+ / 1.15+ Android config.json.
-     */
-    fun extractNodeSummaries(rawInput: String): List<NodeSummary> {
-        val lines = decodeInputLines(rawInput)
-        val summaries = mutableListOf<NodeSummary>()
-        lines.forEachIndexed { index, link ->
-            val uri = runCatching { Uri.parse(link) }.getOrNull() ?: return@forEachIndexed
-            val scheme = uri.scheme?.lowercase() ?: return@forEachIndexed
-            val host = uri.host?.trim('[', ']') ?: return@forEachIndexed
-            val port = if (uri.port != -1) uri.port else return@forEachIndexed
-            val protocol = when (scheme) {
-                "vless" -> "VLESS"
-                "hy2", "hysteria2" -> "HY2"
-                "tuic" -> "TUIC"
-                "trojan" -> "TROJAN"
-                "ss" -> "SS"
-                "anytls" -> "ANYTLS"
-                else -> return@forEachIndexed
-            }
-            val rawFragment = uri.fragment?.takeIf { it.isNotBlank() }?.let {
-                runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
-            } ?: "$scheme-${index + 1}"
-            val tag = "$rawFragment (#${index + 1})"
-            summaries.add(
-                NodeSummary(
-                    tag = tag,
-                    displayName = rawFragment,
-                    protocol = protocol,
-                    server = host,
-                    port = port
-                )
-            )
-        }
-        return summaries
-    }
+    private val predefinedHosts: Map<String, List<String>> = mapOf(
+        "dns.google" to listOf("8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844"),
+        "dns.alidns.com" to listOf("223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1"),
+        "one.one.one.one" to listOf("1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"),
+        "1dot1dot1dot1.cloudflare-dns.com" to listOf("1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"),
+        "cloudflare-dns.com" to listOf("104.16.249.249", "104.16.248.249", "2606:4700::6810:f8f9", "2606:4700::6810:f9f9"),
+        "dns.cloudflare.com" to listOf("162.159.61.8", "172.64.41.8", "2a06:98c1:52::8", "2803:f800:53::8"),
+        "dot.pub" to listOf("1.12.12.12", "120.53.53.53"),
+        "doh.pub" to listOf("1.12.12.12", "120.53.53.53"),
+        "dns.quad9.net" to listOf("9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"),
+        "dns.yandex.net" to listOf("77.88.8.8", "77.88.8.1", "2a02:6b8::feed:0ff", "2a02:6b8:0:1::feed:0ff"),
+        "dns.sb" to listOf("45.11.45.11", "185.222.222.222", "2a09::", "2a11::"),
+        "dns.umbrella.com" to listOf("208.67.220.220", "208.67.222.222", "2620:119:35::35", "2620:119:53::53"),
+        "dns.sse.cisco.com" to listOf("208.67.220.220", "208.67.222.222", "2620:119:35::35", "2620:119:53::53"),
+        "engage.cloudflareclient.com" to listOf("162.159.192.1", "2606:4700:d0::a29f:c001")
+    )
+
+    fun extractNodeSummaries(rawInput: String): List<NodeSummary> =
+        parseAllNodes(rawInput, strictTlsVerify = true).map { it.summary }
 
     fun buildConfigFromInput(
         rawInput: String,
@@ -66,32 +54,23 @@ object ConfigGenerator {
         logOutputPath: String? = null,
         selectedNodeTag: String? = null
     ): String {
-        val lines = decodeInputLines(rawInput)
-        val parsedNodes = mutableListOf<JsonObject>()
-        val proxyDomains = linkedSetOf<String>()
-
-        lines.forEachIndexed { index, link ->
-            val result = parseShareLink(link, index + 1, strictTlsVerify)
-            if (result != null) {
-                parsedNodes.add(result.first)
-                result.second?.let { proxyDomains.add(it) }
-            }
-        }
-
+        val parsedNodes = parseAllNodes(rawInput, strictTlsVerify)
         require(parsedNodes.isNotEmpty()) {
             "No valid vless, hy2, tuic, trojan, ss, or anytls links found."
         }
 
+        val proxyDomains = parsedNodes.mapNotNullTo(linkedSetOf()) { it.domainHost }
         val allOutbounds = buildJsonArray {
             if (parsedNodes.size == 1) {
-                val singleNode = JsonObject(
-                    parsedNodes[0].toMutableMap().apply {
-                        put("tag", JsonPrimitive("proxy"))
-                    }
+                add(
+                    JsonObject(
+                        parsedNodes[0].outbound.toMutableMap().apply {
+                            put("tag", JsonPrimitive("proxy"))
+                        }
+                    )
                 )
-                add(singleNode)
             } else {
-                val nodeTags = parsedNodes.map { it["tag"]!!.jsonPrimitive.content }
+                val nodeTags = parsedNodes.map { it.summary.tag }
                 val effectiveDefault = selectedNodeTag?.takeIf { nodeTags.contains(it) } ?: "auto"
                 add(
                     buildJsonObject {
@@ -118,7 +97,7 @@ object ConfigGenerator {
                         put("interrupt_exist_connections", false)
                     }
                 )
-                parsedNodes.forEach { add(it) }
+                parsedNodes.forEach { add(it.outbound) }
             }
 
             add(
@@ -140,53 +119,14 @@ object ConfigGenerator {
                 put("strategy", "ipv4_only")
                 put("client_subnet", "0.0.0.0/0")
                 putJsonArray("servers") {
-                    // Bootstrap/direct resolver delegated to Android LocalDNSTransport on physical NIC
                     add(
                         buildJsonObject {
                             put("type", "local")
                             put("tag", "direct_dns")
                         }
                     )
-                    // Primary proxied DoH resolver with TLS 1.3 + uTLS Chrome fingerprint
-                    add(
-                        buildJsonObject {
-                            put("type", "https")
-                            put("tag", "remote_dns")
-                            put("server", "cloudflare-dns.com")
-                            put("path", "/dns-query")
-                            put("detour", "proxy")
-                            put("domain_resolver", "hosts_dns")
-                            putJsonObject("tls") {
-                                put("enabled", true)
-                                put("server_name", "cloudflare-dns.com")
-                                put("min_version", "1.3")
-                                putJsonObject("utls") {
-                                    put("enabled", true)
-                                    put("fingerprint", "chrome")
-                                }
-                            }
-                        }
-                    )
-                    // Secondary proxied DoH resolver (Quad9)
-                    add(
-                        buildJsonObject {
-                            put("type", "https")
-                            put("tag", "remote_dns_fallback")
-                            put("server", "dns.quad9.net")
-                            put("path", "/dns-query")
-                            put("detour", "proxy")
-                            put("domain_resolver", "hosts_dns")
-                            putJsonObject("tls") {
-                                put("enabled", true)
-                                put("server_name", "dns.quad9.net")
-                                put("min_version", "1.3")
-                                putJsonObject("utls") {
-                                    put("enabled", true)
-                                    put("fingerprint", "chrome")
-                                }
-                            }
-                        }
-                    )
+                    add(buildDohServer("remote_dns", "cloudflare-dns.com"))
+                    add(buildDohServer("remote_dns_fallback", "dns.quad9.net"))
                     add(buildHostsDnsServer())
                 }
 
@@ -194,9 +134,7 @@ object ConfigGenerator {
                     add(
                         buildJsonObject {
                             put("server", "hosts_dns")
-                            putJsonArray("preferred_by") {
-                                add("hosts_dns")
-                            }
+                            putJsonArray("preferred_by") { add("hosts_dns") }
                         }
                     )
                     add(
@@ -211,7 +149,6 @@ object ConfigGenerator {
                             put("clash_mode", "Direct")
                         }
                     )
-                    // Suppress SVCB/HTTPS records to prevent ECH/HTTP3 SNI bypasses
                     add(
                         buildJsonObject {
                             put("action", "predefined")
@@ -222,14 +159,11 @@ object ConfigGenerator {
                             }
                         }
                     )
-                    // Suppress AAAA records to prevent IPv6 DNS leaks
                     add(
                         buildJsonObject {
                             put("action", "predefined")
                             put("rcode", "NOERROR")
-                            putJsonArray("query_type") {
-                                add("AAAA")
-                            }
+                            putJsonArray("query_type") { add("AAAA") }
                         }
                     )
                     if (proxyDomains.isNotEmpty()) {
@@ -271,21 +205,15 @@ object ConfigGenerator {
                 put("auto_detect_interface", true)
 
                 putJsonArray("rules") {
-                    // Drop local discovery / mDNS broadcast leaks
                     add(
                         buildJsonObject {
                             putJsonArray("network") { add("udp") }
                             putJsonArray("port") {
-                                add(135)
-                                add(137)
-                                add(138)
-                                add(139)
-                                add(5353)
+                                add(135); add(137); add(138); add(139); add(5353)
                             }
                             put("action", "reject")
                         }
                     )
-                    // Drop multicast leaks
                     add(
                         buildJsonObject {
                             putJsonArray("ip_cidr") {
@@ -295,7 +223,6 @@ object ConfigGenerator {
                             put("action", "reject")
                         }
                     )
-                    // Drop TUN self-loop traffic
                     add(
                         buildJsonObject {
                             putJsonArray("ip_cidr") {
@@ -306,12 +233,7 @@ object ConfigGenerator {
                             put("method", "drop")
                         }
                     )
-                    add(
-                        buildJsonObject {
-                            put("action", "sniff")
-                        }
-                    )
-                    // Intercept all port 53 / DNS traffic into encrypted DoH pipeline
+                    add(buildJsonObject { put("action", "sniff") })
                     add(
                         buildJsonObject {
                             put("type", "logical")
@@ -335,7 +257,6 @@ object ConfigGenerator {
                             put("clash_mode", "Global")
                         }
                     )
-                    // Block QUIC (UDP/443) so browsers negotiate TCP/TLS 1.3 through proxy
                     add(
                         buildJsonObject {
                             putJsonArray("network") { add("udp") }
@@ -343,7 +264,6 @@ object ConfigGenerator {
                             put("action", "reject")
                         }
                     )
-                    // Fail-closed IPv6 drop to prevent dual-stack leaks
                     add(
                         buildJsonObject {
                             put("ip_version", 6)
@@ -360,58 +280,35 @@ object ConfigGenerator {
 
                 put("final", "proxy")
             }
-
-            // Memory-lean runtime: omit SQLite cache_file and reverse_mapping
         }
 
-        return prettyJson.encodeToString(JsonObject.serializer(), rootConfig)
+        return compactJson.encodeToString(JsonObject.serializer(), rootConfig)
+    }
+
+    private fun buildDohServer(tag: String, host: String): JsonObject = buildJsonObject {
+        put("type", "https")
+        put("tag", tag)
+        put("server", host)
+        put("path", "/dns-query")
+        put("detour", "proxy")
+        put("domain_resolver", "hosts_dns")
+        putJsonObject("tls") {
+            put("enabled", true)
+            put("server_name", host)
+            put("min_version", "1.3")
+            putJsonObject("utls") {
+                put("enabled", true)
+                put("fingerprint", "chrome")
+            }
+        }
     }
 
     private fun buildHostsDnsServer(): JsonObject = buildJsonObject {
         put("type", "hosts")
         put("tag", "hosts_dns")
         putJsonObject("predefined") {
-            putJsonArray("dns.google") {
-                add("8.8.8.8"); add("8.8.4.4"); add("2001:4860:4860::8888"); add("2001:4860:4860::8844")
-            }
-            putJsonArray("dns.alidns.com") {
-                add("223.5.5.5"); add("223.6.6.6"); add("2400:3200::1"); add("2400:3200:baba::1")
-            }
-            putJsonArray("one.one.one.one") {
-                add("1.1.1.1"); add("1.0.0.1"); add("2606:4700:4700::1111"); add("2606:4700:4700::1001")
-            }
-            putJsonArray("1dot1dot1dot1.cloudflare-dns.com") {
-                add("1.1.1.1"); add("1.0.0.1"); add("2606:4700:4700::1111"); add("2606:4700:4700::1001")
-            }
-            putJsonArray("cloudflare-dns.com") {
-                add("104.16.249.249"); add("104.16.248.249"); add("2606:4700::6810:f8f9"); add("2606:4700::6810:f9f9")
-            }
-            putJsonArray("dns.cloudflare.com") {
-                add("162.159.61.8"); add("172.64.41.8"); add("2a06:98c1:52::8"); add("2803:f800:53::8")
-            }
-            putJsonArray("dot.pub") {
-                add("1.12.12.12"); add("120.53.53.53")
-            }
-            putJsonArray("doh.pub") {
-                add("1.12.12.12"); add("120.53.53.53")
-            }
-            putJsonArray("dns.quad9.net") {
-                add("9.9.9.9"); add("149.112.112.112"); add("2620:fe::fe"); add("2620:fe::9")
-            }
-            putJsonArray("dns.yandex.net") {
-                add("77.88.8.8"); add("77.88.8.1"); add("2a02:6b8::feed:0ff"); add("2a02:6b8:0:1::feed:0ff")
-            }
-            putJsonArray("dns.sb") {
-                add("45.11.45.11"); add("185.222.222.222"); add("2a09::"); add("2a11::")
-            }
-            putJsonArray("dns.umbrella.com") {
-                add("208.67.220.220"); add("208.67.222.222"); add("2620:119:35::35"); add("2620:119:53::53")
-            }
-            putJsonArray("dns.sse.cisco.com") {
-                add("208.67.220.220"); add("208.67.222.222"); add("2620:119:35::35"); add("2620:119:53::53")
-            }
-            putJsonArray("engage.cloudflareclient.com") {
-                add("162.159.192.1"); add("2606:4700:d0::a29f:c001")
+            predefinedHosts.forEach { (host, ips) ->
+                putJsonArray(host) { ips.forEach { add(it) } }
             }
         }
     }
@@ -421,12 +318,9 @@ object ConfigGenerator {
         if (trimmed.isEmpty()) return emptyList()
 
         val expanded = if (!trimmed.contains("://")) {
-            try {
-                val decoded = Base64.decode(trimmed, Base64.DEFAULT or Base64.NO_WRAP)
-                String(decoded, Charsets.UTF_8)
-            } catch (_: Exception) {
-                trimmed
-            }
+            runCatching {
+                String(Base64.decode(trimmed, Base64.DEFAULT or Base64.NO_WRAP), Charsets.UTF_8)
+            }.getOrDefault(trimmed)
         } else {
             trimmed
         }
@@ -437,33 +331,60 @@ object ConfigGenerator {
             .filter { it.contains("://") }
     }
 
-    private fun parseShareLink(
+    private fun parseAllNodes(rawInput: String, strictTlsVerify: Boolean): List<ParsedNode> =
+        decodeInputLines(rawInput).mapIndexedNotNull { idx, link ->
+            parseSingleNode(link, idx + 1, strictTlsVerify)
+        }
+
+    private fun parseSingleNode(
         link: String,
         index: Int,
         strictTlsVerify: Boolean
-    ): Pair<JsonObject, String?>? {
-        val uri = Uri.parse(link)
+    ): ParsedNode? {
+        val uri = runCatching { Uri.parse(link) }.getOrNull() ?: return null
         val scheme = uri.scheme?.lowercase() ?: return null
-        val host = uri.host?.trim('[', ']') ?: return null
-        val port = if (uri.port != -1) uri.port else return null
-        val userInfo = uri.userInfo ?: ""
-        val rawFragment = uri.fragment?.takeIf { it.isNotBlank() }?.let {
+        val host = uri.host?.trim('[', ']')?.takeIf { it.isNotEmpty() } ?: return null
+        val port = uri.port.takeIf { it in 1..65535 } ?: return null
+
+        val protocolLabel = when (scheme) {
+            "vless" -> "VLESS"
+            "hy2", "hysteria2" -> "HY2"
+            "tuic" -> "TUIC"
+            "trojan" -> "TROJAN"
+            "ss" -> "SS"
+            "anytls" -> "ANYTLS"
+            else -> return null
+        }
+
+        val userInfo = uri.userInfo.orEmpty()
+        val displayName = uri.fragment?.takeIf { it.isNotBlank() }?.let {
             runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
         } ?: "$scheme-$index"
-        val tag = "$rawFragment (#$index)"
+        val tag = "$displayName (#$index)"
         val domainHost = host.takeIf { !isIpLiteral(it) }
+        val isDomain = domainHost != null
 
         val outbound = when (scheme) {
-            "vless" -> parseVless(uri, tag, host, port, userInfo, domainHost != null, strictTlsVerify)
-            "hy2", "hysteria2" -> parseHysteria2(uri, tag, host, port, userInfo, domainHost != null, strictTlsVerify)
-            "tuic" -> parseTuic(uri, tag, host, port, userInfo, domainHost != null, strictTlsVerify)
-            "trojan" -> parseTrojan(uri, tag, host, port, userInfo, domainHost != null, strictTlsVerify)
-            "ss" -> parseShadowsocks(tag, host, port, userInfo, domainHost != null)
-            "anytls" -> parseAnyTls(uri, tag, host, port, userInfo, domainHost != null, strictTlsVerify)
+            "vless" -> parseVless(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
+            "hy2", "hysteria2" -> parseHysteria2(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
+            "tuic" -> parseTuic(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
+            "trojan" -> parseTrojan(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
+            "ss" -> parseShadowsocks(tag, host, port, userInfo, isDomain)
+            "anytls" -> parseAnyTls(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
             else -> null
         } ?: return null
 
-        return outbound to domainHost
+        return ParsedNode(
+            summary = NodeSummary(
+                tag = tag,
+                displayName = displayName,
+                protocol = protocolLabel,
+                server = host,
+                port = port
+            ),
+            outbound = outbound,
+            domainHost = domainHost
+        )
     }
 
     private fun parseVless(
@@ -478,7 +399,7 @@ object ConfigGenerator {
         val security = getParam(uri, "security")?.lowercase() ?: "none"
         val flow = getParam(uri, "flow").orEmpty()
         val type = getParam(uri, "type") ?: "tcp"
-        val hasTls = (security == "tls" || security == "reality")
+        val hasTls = security == "tls" || security == "reality"
 
         return buildJsonObject {
             put("type", "vless")
@@ -492,7 +413,7 @@ object ConfigGenerator {
                 put("flow", flow)
             }
             if (hasTls) {
-                put("tls", buildTlsBlock(uri, host, isReality = (security == "reality"), strictTlsVerify = strictTlsVerify))
+                put("tls", buildTlsBlock(uri, host, isReality = security == "reality", strictTlsVerify = strictTlsVerify))
             }
             buildTransportBlock(uri, type)?.let { put("transport", it) }
         }
@@ -575,7 +496,7 @@ object ConfigGenerator {
             put("password", password)
             if (isDomain) put("domain_resolver", "direct_dns")
             if (security != "none") {
-                put("tls", buildTlsBlock(uri, host, isReality = (security == "reality"), strictTlsVerify = strictTlsVerify))
+                put("tls", buildTlsBlock(uri, host, isReality = security == "reality", strictTlsVerify = strictTlsVerify))
             }
             buildTransportBlock(uri, type)?.let { put("transport", it) }
         }
@@ -609,7 +530,9 @@ object ConfigGenerator {
         val decoded = if (userInfo.contains(":")) {
             userInfo
         } else {
-            String(Base64.decode(userInfo, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING), Charsets.UTF_8)
+            runCatching {
+                String(Base64.decode(userInfo, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING), Charsets.UTF_8)
+            }.getOrDefault(userInfo)
         }
         val parts = decoded.split(":", limit = 2)
         return buildJsonObject {
@@ -652,52 +575,46 @@ object ConfigGenerator {
             }
 
             if (isReality) {
-                val pbk = getParam(uri, "pbk").orEmpty()
-                val sid = getParam(uri, "sid").orEmpty()
                 putJsonObject("reality") {
                     put("enabled", true)
-                    put("public_key", pbk)
-                    put("short_id", sid)
+                    put("public_key", getParam(uri, "pbk").orEmpty())
+                    put("short_id", getParam(uri, "sid").orEmpty())
                 }
             }
         }
     }
 
-    private fun buildTransportBlock(uri: Uri, type: String): JsonObject? {
-        return when (type.lowercase()) {
-            "ws" -> buildJsonObject {
-                put("type", "ws")
-                put("path", getParam(uri, "path") ?: "/")
-                getParam(uri, "host")?.takeIf { it.isNotBlank() }?.let { hostHeader ->
-                    putJsonObject("headers") { put("Host", hostHeader) }
-                }
-                getParam(uri, "ed")?.toIntOrNull()?.takeIf { it > 0 }?.let { ed ->
-                    put("max_early_data", ed)
-                    put("early_data_header_name", getParam(uri, "eh") ?: "Sec-WebSocket-Protocol")
-                }
+    private fun buildTransportBlock(uri: Uri, type: String): JsonObject? = when (type.lowercase()) {
+        "ws" -> buildJsonObject {
+            put("type", "ws")
+            put("path", getParam(uri, "path") ?: "/")
+            getParam(uri, "host")?.takeIf { it.isNotBlank() }?.let { hostHeader ->
+                putJsonObject("headers") { put("Host", hostHeader) }
             }
-            "grpc" -> buildJsonObject {
-                put("type", "grpc")
-                put("service_name", getParam(uri, "serviceName") ?: "")
+            getParam(uri, "ed")?.toIntOrNull()?.takeIf { it > 0 }?.let { ed ->
+                put("max_early_data", ed)
+                put("early_data_header_name", getParam(uri, "eh") ?: "Sec-WebSocket-Protocol")
             }
-            "http", "h2" -> buildJsonObject {
-                put("type", "http")
-                put("path", getParam(uri, "path") ?: "/")
-                getParam(uri, "host")?.takeIf { it.isNotBlank() }?.let { hostHeader ->
-                    putJsonArray("host") {
-                        hostHeader.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
-                    }
-                }
-            }
-            "httpupgrade" -> buildJsonObject {
-                put("type", "httpupgrade")
-                put("path", getParam(uri, "path") ?: "/")
-                getParam(uri, "host")?.takeIf { it.isNotBlank() }?.let { hostHeader ->
-                    put("host", hostHeader)
-                }
-            }
-            else -> null
         }
+        "grpc" -> buildJsonObject {
+            put("type", "grpc")
+            put("service_name", getParam(uri, "serviceName") ?: "")
+        }
+        "http", "h2" -> buildJsonObject {
+            put("type", "http")
+            put("path", getParam(uri, "path") ?: "/")
+            getParam(uri, "host")?.takeIf { it.isNotBlank() }?.let { hostHeader ->
+                putJsonArray("host") {
+                    hostHeader.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+                }
+            }
+        }
+        "httpupgrade" -> buildJsonObject {
+            put("type", "httpupgrade")
+            put("path", getParam(uri, "path") ?: "/")
+            getParam(uri, "host")?.takeIf { it.isNotBlank() }?.let { put("host", it) }
+        }
+        else -> null
     }
 
     private fun getParam(uri: Uri, key: String): String? {
@@ -706,8 +623,7 @@ object ConfigGenerator {
             val eqIdx = pair.indexOf('=')
             val rawKey = if (eqIdx >= 0) pair.substring(0, eqIdx) else pair
             if (Uri.decode(rawKey) == key) {
-                val rawVal = if (eqIdx >= 0) pair.substring(eqIdx + 1) else ""
-                return Uri.decode(rawVal)
+                return Uri.decode(if (eqIdx >= 0) pair.substring(eqIdx + 1) else "")
             }
         }
         return null
