@@ -16,6 +16,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
+import android.system.Os
 import android.service.quicksettings.TileService
 import com.example.singboxlite.R
 import com.example.singboxlite.config.ConfigGenerator
@@ -109,19 +110,22 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 logFile.createNewFile()
             }
 
+            runCatching {
+                Os.setenv("GOGC", "20", true)
+                Os.setenv("GOMEMLIMIT", "24MiB", true)
+            }
             Libbox.setup(
                 SetupOptions().apply {
                     basePath = filesDir.absolutePath
                     workingPath = filesDir.absolutePath
                     tempPath = cacheDir.absolutePath
+                    fixAndroidStack = true
                 }
             )
-            Libbox.setMemoryLimit(true)
             Libbox.checkConfig(configJson)
             val server = Libbox.newCommandServer(this, this)
             server.start()
             server.startOrReloadService(configJson, OverrideOptions())
-            Libbox.setMemoryLimit(true)
             commandServer = server
             setRunningState(true)
             appendLog("INFO: Encrypted DoH + sing-box tunnel started (:bg low-RAM mode).")
