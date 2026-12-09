@@ -144,8 +144,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
 
             runCatching {
-                Os.setenv("GOGC", "15", true)
-                Os.setenv("GOMEMLIMIT", "16MiB", true)
+                Os.setenv("GOGC", "20", true)
+                Os.setenv("GOMEMLIMIT", "24MiB", true)
             }
             Libbox.setup(
                 SetupOptions().apply {
@@ -162,7 +162,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             commandServer = server
             setRunningState(true)
             val activeLabel = selectedNode ?: "Auto"
-            appendLog("WARN: Tunnel active ($activeLabel | 16MiB cap | system TUN 9000 MTU).")
+            appendLog("INFO: Tunnel active ($activeLabel | 24MiB cap | TUN 1400 MTU).")
             updateNotification("Connected ($activeLabel)")
         } catch (e: Exception) {
             appendLog("FATAL: ${e.message}")

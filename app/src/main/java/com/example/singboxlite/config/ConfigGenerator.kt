@@ -131,7 +131,7 @@ object ConfigGenerator {
 
         val rootConfig = buildJsonObject {
             putJsonObject("log") {
-                put("level", "warn")
+                put("level", "info")
                 logOutputPath?.let { put("output", it) }
                 put("timestamp", true)
             }
@@ -252,12 +252,11 @@ object ConfigGenerator {
                     buildJsonObject {
                         put("type", "tun")
                         put("tag", "tun")
-                        put("stack", "system")
                         putJsonArray("address") {
                             add("172.18.0.1/30")
                             add("fdfe:dcba:9876::1/126")
                         }
-                        put("mtu", 9000)
+                        put("mtu", 1400)
                         put("auto_route", true)
                     }
                 )
