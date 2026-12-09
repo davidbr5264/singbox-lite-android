@@ -106,20 +106,24 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             .setSession("sing-box Lite")
             .setMtu(options.mtu)
 
+        var hasInet4 = false
         val inet4 = options.inet4Address
         while (inet4.hasNext()) {
             val prefix = inet4.next()
             builder.addAddress(prefix.address(), prefix.prefix())
+            hasInet4 = true
         }
+        var hasInet6 = false
         val inet6 = options.inet6Address
         while (inet6.hasNext()) {
             val prefix = inet6.next()
             builder.addAddress(prefix.address(), prefix.prefix())
+            hasInet6 = true
         }
 
         if (options.autoRoute) {
-            builder.addRoute("0.0.0.0", 0)
-            builder.addRoute("::", 0)
+            if (hasInet4) builder.addRoute("0.0.0.0", 0)
+            if (hasInet6) builder.addRoute("::", 0)
         }
 
         applyPerAppRouting(builder)

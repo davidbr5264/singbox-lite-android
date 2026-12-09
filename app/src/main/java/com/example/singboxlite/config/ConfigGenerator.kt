@@ -16,7 +16,7 @@ object ConfigGenerator {
 
     /**
      * Parses one or more newline-separated share links (or a Base64 subscription payload)
-     * and generates a sing-box 1.15+ Android config.json matching the install.ps1 schema.
+     * and generates a schema-compliant sing-box 1.14+ / 1.15+ Android config.json.
      */
     fun buildConfigFromInput(rawInput: String): String {
         val lines = decodeInputLines(rawInput)
@@ -90,6 +90,7 @@ object ConfigGenerator {
             putJsonObject("dns") {
                 put("optimistic", true)
                 put("strategy", "ipv4_only")
+                put("client_subnet", "0.0.0.0/0")
                 putJsonArray("servers") {
                     add(
                         buildJsonObject {
@@ -100,12 +101,11 @@ object ConfigGenerator {
                     add(
                         buildJsonObject {
                             put("type", "https")
+                            put("tag", "remote_dns")
                             put("server", "cloudflare-dns.com")
                             put("path", "/dns-query")
-                            put("tag", "remote_dns")
                             put("detour", "proxy")
                             put("domain_resolver", "hosts_dns")
-                            put("client_subnet", "0.0.0.0/0")
                             putJsonObject("tls") {
                                 put("enabled", true)
                                 put("server_name", "cloudflare-dns.com")
@@ -130,7 +130,9 @@ object ConfigGenerator {
                     add(
                         buildJsonObject {
                             put("server", "hosts_dns")
-                            put("preferred_by", "hosts_dns")
+                            putJsonArray("preferred_by") {
+                                add("hosts_dns")
+                            }
                         }
                     )
                     add(
@@ -150,8 +152,8 @@ object ConfigGenerator {
                             put("action", "predefined")
                             put("rcode", "NOERROR")
                             putJsonArray("query_type") {
-                                add(64)
-                                add(65)
+                                add("SVCB")
+                                add("HTTPS")
                             }
                         }
                     )
@@ -160,7 +162,7 @@ object ConfigGenerator {
                             put("action", "predefined")
                             put("rcode", "NOERROR")
                             putJsonArray("query_type") {
-                                add(28)
+                                add("AAAA")
                             }
                         }
                     )
@@ -186,6 +188,7 @@ object ConfigGenerator {
                         put("tag", "tun")
                         putJsonArray("address") {
                             add("172.18.0.1/30")
+                            add("fdfe:dcba:9876::1/126")
                         }
                         put("mtu", 1400)
                         put("auto_route", true)
@@ -229,7 +232,10 @@ object ConfigGenerator {
                     )
                     add(
                         buildJsonObject {
-                            putJsonArray("ip_cidr") { add("172.18.0.1/32") }
+                            putJsonArray("ip_cidr") {
+                                add("172.18.0.1/32")
+                                add("fdfe:dcba:9876::1/128")
+                            }
                             put("action", "reject")
                             put("method", "drop")
                         }
@@ -406,9 +412,10 @@ object ConfigGenerator {
         uuid: String,
         isDomain: Boolean
     ): JsonObject {
-        val security = getParam(uri, "security") ?: "none"
+        val security = getParam(uri, "security")?.lowercase() ?: "none"
         val flow = getParam(uri, "flow").orEmpty()
         val type = getParam(uri, "type") ?: "tcp"
+        val hasTls = (security == "tls" || security == "reality")
 
         return buildJsonObject {
             put("type", "vless")
@@ -418,10 +425,10 @@ object ConfigGenerator {
             put("uuid", uuid)
             put("packet_encoding", "xudp")
             if (isDomain) put("domain_resolver", "direct_dns")
-            if (flow.isNotEmpty() && type.equals("tcp", ignoreCase = true)) {
+            if (flow == "xtls-rprx-vision" && type.equals("tcp", ignoreCase = true) && hasTls) {
                 put("flow", flow)
             }
-            if (security == "tls" || security == "reality") {
+            if (hasTls) {
                 put("tls", buildTlsBlock(uri, host, isReality = (security == "reality")))
             }
             buildTransportBlock(uri, type)?.let { put("transport", it) }
@@ -436,7 +443,7 @@ object ConfigGenerator {
         password: String,
         isDomain: Boolean
     ): JsonObject {
-        val obfs = getParam(uri, "obfs")
+        val obfs = getParam(uri, "obfs")?.takeIf { it.isNotBlank() && !it.equals("none", ignoreCase = true) }
         val obfsPassword = getParam(uri, "obfs-password").orEmpty()
 
         return buildJsonObject {
@@ -446,13 +453,13 @@ object ConfigGenerator {
             put("server_port", port)
             put("password", password)
             if (isDomain) put("domain_resolver", "direct_dns")
-            if (!obfs.isNullOrEmpty()) {
+            if (obfs != null) {
                 putJsonObject("obfs") {
                     put("type", obfs)
                     put("password", obfsPassword)
                 }
             }
-            put("tls", buildTlsBlock(uri, host, isReality = false, forceTls = true))
+            put("tls", buildTlsBlock(uri, host, isReality = false))
         }
     }
 
@@ -468,6 +475,7 @@ object ConfigGenerator {
         val uuid = parts.getOrElse(0) { "" }
         val password = parts.getOrElse(1) { "" }
         val congestion = getParam(uri, "congestion_control") ?: "bbr"
+        val udpRelayMode = getParam(uri, "udp_relay_mode")?.takeIf { it.isNotBlank() }
 
         return buildJsonObject {
             put("type", "tuic")
@@ -475,10 +483,11 @@ object ConfigGenerator {
             put("server", host)
             put("server_port", port)
             put("uuid", uuid)
-            put("password", password)
+            if (password.isNotEmpty()) put("password", password)
             put("congestion_control", congestion)
+            if (udpRelayMode != null) put("udp_relay_mode", udpRelayMode)
             if (isDomain) put("domain_resolver", "direct_dns")
-            put("tls", buildTlsBlock(uri, host, isReality = false, forceTls = true))
+            put("tls", buildTlsBlock(uri, host, isReality = false))
         }
     }
 
@@ -490,6 +499,7 @@ object ConfigGenerator {
         password: String,
         isDomain: Boolean
     ): JsonObject {
+        val security = getParam(uri, "security")?.lowercase() ?: "tls"
         val type = getParam(uri, "type") ?: "tcp"
         return buildJsonObject {
             put("type", "trojan")
@@ -498,7 +508,9 @@ object ConfigGenerator {
             put("server_port", port)
             put("password", password)
             if (isDomain) put("domain_resolver", "direct_dns")
-            put("tls", buildTlsBlock(uri, host, isReality = false, forceTls = true))
+            if (security != "none") {
+                put("tls", buildTlsBlock(uri, host, isReality = (security == "reality")))
+            }
             buildTransportBlock(uri, type)?.let { put("transport", it) }
         }
     }
@@ -517,7 +529,7 @@ object ConfigGenerator {
         put("server_port", port)
         put("password", password)
         if (isDomain) put("domain_resolver", "direct_dns")
-        put("tls", buildTlsBlock(uri, host, isReality = false, forceTls = true))
+        put("tls", buildTlsBlock(uri, host, isReality = false))
     }
 
     private fun parseShadowsocks(
@@ -530,7 +542,7 @@ object ConfigGenerator {
         val decoded = if (userInfo.contains(":")) {
             userInfo
         } else {
-            String(Base64.decode(userInfo, Base64.URL_SAFE or Base64.NO_WRAP), Charsets.UTF_8)
+            String(Base64.decode(userInfo, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING), Charsets.UTF_8)
         }
         val parts = decoded.split(":", limit = 2)
         return buildJsonObject {
@@ -547,8 +559,7 @@ object ConfigGenerator {
     private fun buildTlsBlock(
         uri: Uri,
         defaultServerName: String,
-        isReality: Boolean,
-        forceTls: Boolean = true
+        isReality: Boolean
     ): JsonObject {
         val sni = getParam(uri, "sni")?.takeIf { it.isNotBlank() } ?: defaultServerName
         val fp = getParam(uri, "fp")?.takeIf { it.isNotBlank() } ?: "chrome"
@@ -556,10 +567,9 @@ object ConfigGenerator {
         val insecure = !isReality && (getParam(uri, "insecure") == "1" || getParam(uri, "allowInsecure") == "1")
 
         return buildJsonObject {
-            put("enabled", forceTls)
+            put("enabled", true)
             put("server_name", sni)
             put("insecure", insecure)
-            put("min_version", "1.3")
 
             if (!alpnRaw.isNullOrBlank()) {
                 putJsonArray("alpn") {
@@ -600,6 +610,15 @@ object ConfigGenerator {
             "grpc" -> buildJsonObject {
                 put("type", "grpc")
                 put("service_name", getParam(uri, "serviceName") ?: "")
+            }
+            "http", "h2" -> buildJsonObject {
+                put("type", "http")
+                put("path", getParam(uri, "path") ?: "/")
+                getParam(uri, "host")?.takeIf { it.isNotBlank() }?.let { hostHeader ->
+                    putJsonArray("host") {
+                        hostHeader.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+                    }
+                }
             }
             "httpupgrade" -> buildJsonObject {
                 put("type", "httpupgrade")
