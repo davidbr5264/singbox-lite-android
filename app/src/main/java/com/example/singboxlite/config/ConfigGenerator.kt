@@ -16,15 +16,15 @@ object ConfigGenerator {
 
     /**
      * Parses one or more newline-separated share links (or a Base64 subscription payload)
-     * and generates a schema-compliant sing-box 1.14+ / 1.15+ Android config.json.
+     * and generates a hardened, zero-plaintext-DNS sing-box 1.14+ / 1.15+ Android config.json.
      */
-    fun buildConfigFromInput(rawInput: String): String {
+    fun buildConfigFromInput(rawInput: String, strictTlsVerify: Boolean = true): String {
         val lines = decodeInputLines(rawInput)
         val parsedNodes = mutableListOf<JsonObject>()
         val proxyDomains = linkedSetOf<String>()
 
         lines.forEachIndexed { index, link ->
-            val result = parseShareLink(link, index + 1)
+            val result = parseShareLink(link, index + 1, strictTlsVerify)
             if (result != null) {
                 parsedNodes.add(result.first)
                 result.second?.let { proxyDomains.add(it) }
@@ -83,21 +83,34 @@ object ConfigGenerator {
 
         val rootConfig = buildJsonObject {
             putJsonObject("log") {
-                put("level", "info")
+                put("level", "warn")
                 put("timestamp", true)
             }
 
             putJsonObject("dns") {
-                put("optimistic", true)
                 put("strategy", "ipv4_only")
                 put("client_subnet", "0.0.0.0/0")
+                put("reverse_mapping", true)
                 putJsonArray("servers") {
+                    // Encrypted IP-based DoH (zero plaintext UDP bootstrap)
                     add(
                         buildJsonObject {
-                            put("type", "local")
-                            put("tag", "bootstrap_dns")
+                            put("type", "https")
+                            put("tag", "direct_dns")
+                            put("server", "1.1.1.1")
+                            put("path", "/dns-query")
+                            putJsonObject("tls") {
+                                put("enabled", true)
+                                put("server_name", "one.one.one.one")
+                                put("min_version", "1.3")
+                                putJsonObject("utls") {
+                                    put("enabled", true)
+                                    put("fingerprint", "chrome")
+                                }
+                            }
                         }
                     )
+                    // Primary proxied DoH resolver with TLS 1.3 + uTLS Chrome fingerprint
                     add(
                         buildJsonObject {
                             put("type", "https")
@@ -117,10 +130,24 @@ object ConfigGenerator {
                             }
                         }
                     )
+                    // Secondary proxied DoH resolver (Quad9)
                     add(
                         buildJsonObject {
-                            put("type", "local")
-                            put("tag", "direct_dns")
+                            put("type", "https")
+                            put("tag", "remote_dns_fallback")
+                            put("server", "dns.quad9.net")
+                            put("path", "/dns-query")
+                            put("detour", "proxy")
+                            put("domain_resolver", "hosts_dns")
+                            putJsonObject("tls") {
+                                put("enabled", true)
+                                put("server_name", "dns.quad9.net")
+                                put("min_version", "1.3")
+                                putJsonObject("utls") {
+                                    put("enabled", true)
+                                    put("fingerprint", "chrome")
+                                }
+                            }
                         }
                     )
                     add(buildHostsDnsServer())
@@ -147,6 +174,7 @@ object ConfigGenerator {
                             put("clash_mode", "Direct")
                         }
                     )
+                    // Suppress SVCB/HTTPS records to prevent ECH/HTTP3 SNI bypasses
                     add(
                         buildJsonObject {
                             put("action", "predefined")
@@ -157,6 +185,7 @@ object ConfigGenerator {
                             }
                         }
                     )
+                    // Suppress AAAA records to prevent IPv6 DNS leaks
                     add(
                         buildJsonObject {
                             put("action", "predefined")
@@ -208,6 +237,7 @@ object ConfigGenerator {
                 put("auto_detect_interface", true)
 
                 putJsonArray("rules") {
+                    // Drop local discovery / mDNS broadcast leaks
                     add(
                         buildJsonObject {
                             putJsonArray("network") { add("udp") }
@@ -221,6 +251,7 @@ object ConfigGenerator {
                             put("action", "reject")
                         }
                     )
+                    // Drop multicast leaks
                     add(
                         buildJsonObject {
                             putJsonArray("ip_cidr") {
@@ -230,6 +261,7 @@ object ConfigGenerator {
                             put("action", "reject")
                         }
                     )
+                    // Drop TUN self-loop traffic
                     add(
                         buildJsonObject {
                             putJsonArray("ip_cidr") {
@@ -245,6 +277,7 @@ object ConfigGenerator {
                             put("action", "sniff")
                         }
                     )
+                    // Intercept all port 53 / DNS traffic into encrypted DoH pipeline
                     add(
                         buildJsonObject {
                             put("type", "logical")
@@ -268,6 +301,7 @@ object ConfigGenerator {
                             put("clash_mode", "Global")
                         }
                     )
+                    // Block QUIC (UDP/443) so browsers negotiate TCP/TLS 1.3 through proxy
                     add(
                         buildJsonObject {
                             putJsonArray("network") { add("udp") }
@@ -275,6 +309,7 @@ object ConfigGenerator {
                             put("action", "reject")
                         }
                     )
+                    // Fail-closed IPv6 drop to prevent dual-stack leaks
                     add(
                         buildJsonObject {
                             put("ip_version", 6)
@@ -301,7 +336,6 @@ object ConfigGenerator {
             putJsonObject("experimental") {
                 putJsonObject("cache_file") {
                     put("enabled", true)
-                    put("store_dns", true)
                 }
             }
         }
@@ -379,7 +413,11 @@ object ConfigGenerator {
             .filter { it.contains("://") }
     }
 
-    private fun parseShareLink(link: String, index: Int): Pair<JsonObject, String?>? {
+    private fun parseShareLink(
+        link: String,
+        index: Int,
+        strictTlsVerify: Boolean
+    ): Pair<JsonObject, String?>? {
         val uri = Uri.parse(link)
         val scheme = uri.scheme?.lowercase() ?: return null
         val host = uri.host?.trim('[', ']') ?: return null
@@ -392,12 +430,12 @@ object ConfigGenerator {
         val domainHost = host.takeIf { !isIpLiteral(it) }
 
         val outbound = when (scheme) {
-            "vless" -> parseVless(uri, tag, host, port, userInfo, domainHost != null)
-            "hy2", "hysteria2" -> parseHysteria2(uri, tag, host, port, userInfo, domainHost != null)
-            "tuic" -> parseTuic(uri, tag, host, port, userInfo, domainHost != null)
-            "trojan" -> parseTrojan(uri, tag, host, port, userInfo, domainHost != null)
+            "vless" -> parseVless(uri, tag, host, port, userInfo, domainHost != null, strictTlsVerify)
+            "hy2", "hysteria2" -> parseHysteria2(uri, tag, host, port, userInfo, domainHost != null, strictTlsVerify)
+            "tuic" -> parseTuic(uri, tag, host, port, userInfo, domainHost != null, strictTlsVerify)
+            "trojan" -> parseTrojan(uri, tag, host, port, userInfo, domainHost != null, strictTlsVerify)
             "ss" -> parseShadowsocks(tag, host, port, userInfo, domainHost != null)
-            "anytls" -> parseAnyTls(uri, tag, host, port, userInfo, domainHost != null)
+            "anytls" -> parseAnyTls(uri, tag, host, port, userInfo, domainHost != null, strictTlsVerify)
             else -> null
         } ?: return null
 
@@ -410,7 +448,8 @@ object ConfigGenerator {
         host: String,
         port: Int,
         uuid: String,
-        isDomain: Boolean
+        isDomain: Boolean,
+        strictTlsVerify: Boolean
     ): JsonObject {
         val security = getParam(uri, "security")?.lowercase() ?: "none"
         val flow = getParam(uri, "flow").orEmpty()
@@ -429,7 +468,7 @@ object ConfigGenerator {
                 put("flow", flow)
             }
             if (hasTls) {
-                put("tls", buildTlsBlock(uri, host, isReality = (security == "reality")))
+                put("tls", buildTlsBlock(uri, host, isReality = (security == "reality"), strictTlsVerify = strictTlsVerify))
             }
             buildTransportBlock(uri, type)?.let { put("transport", it) }
         }
@@ -441,7 +480,8 @@ object ConfigGenerator {
         host: String,
         port: Int,
         password: String,
-        isDomain: Boolean
+        isDomain: Boolean,
+        strictTlsVerify: Boolean
     ): JsonObject {
         val obfs = getParam(uri, "obfs")?.takeIf { it.isNotBlank() && !it.equals("none", ignoreCase = true) }
         val obfsPassword = getParam(uri, "obfs-password").orEmpty()
@@ -459,7 +499,7 @@ object ConfigGenerator {
                     put("password", obfsPassword)
                 }
             }
-            put("tls", buildTlsBlock(uri, host, isReality = false))
+            put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
         }
     }
 
@@ -469,7 +509,8 @@ object ConfigGenerator {
         host: String,
         port: Int,
         userInfo: String,
-        isDomain: Boolean
+        isDomain: Boolean,
+        strictTlsVerify: Boolean
     ): JsonObject {
         val parts = userInfo.split(":", limit = 2)
         val uuid = parts.getOrElse(0) { "" }
@@ -487,7 +528,7 @@ object ConfigGenerator {
             put("congestion_control", congestion)
             if (udpRelayMode != null) put("udp_relay_mode", udpRelayMode)
             if (isDomain) put("domain_resolver", "direct_dns")
-            put("tls", buildTlsBlock(uri, host, isReality = false))
+            put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
         }
     }
 
@@ -497,7 +538,8 @@ object ConfigGenerator {
         host: String,
         port: Int,
         password: String,
-        isDomain: Boolean
+        isDomain: Boolean,
+        strictTlsVerify: Boolean
     ): JsonObject {
         val security = getParam(uri, "security")?.lowercase() ?: "tls"
         val type = getParam(uri, "type") ?: "tcp"
@@ -509,7 +551,7 @@ object ConfigGenerator {
             put("password", password)
             if (isDomain) put("domain_resolver", "direct_dns")
             if (security != "none") {
-                put("tls", buildTlsBlock(uri, host, isReality = (security == "reality")))
+                put("tls", buildTlsBlock(uri, host, isReality = (security == "reality"), strictTlsVerify = strictTlsVerify))
             }
             buildTransportBlock(uri, type)?.let { put("transport", it) }
         }
@@ -521,7 +563,8 @@ object ConfigGenerator {
         host: String,
         port: Int,
         password: String,
-        isDomain: Boolean
+        isDomain: Boolean,
+        strictTlsVerify: Boolean
     ): JsonObject = buildJsonObject {
         put("type", "anytls")
         put("tag", tag)
@@ -529,7 +572,7 @@ object ConfigGenerator {
         put("server_port", port)
         put("password", password)
         if (isDomain) put("domain_resolver", "direct_dns")
-        put("tls", buildTlsBlock(uri, host, isReality = false))
+        put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
     }
 
     private fun parseShadowsocks(
@@ -559,12 +602,14 @@ object ConfigGenerator {
     private fun buildTlsBlock(
         uri: Uri,
         defaultServerName: String,
-        isReality: Boolean
+        isReality: Boolean,
+        strictTlsVerify: Boolean
     ): JsonObject {
         val sni = getParam(uri, "sni")?.takeIf { it.isNotBlank() } ?: defaultServerName
         val fp = getParam(uri, "fp")?.takeIf { it.isNotBlank() } ?: "chrome"
         val alpnRaw = getParam(uri, "alpn")
-        val insecure = !isReality && (getParam(uri, "insecure") == "1" || getParam(uri, "allowInsecure") == "1")
+        val linkRequestsInsecure = getParam(uri, "insecure") == "1" || getParam(uri, "allowInsecure") == "1"
+        val insecure = !isReality && !strictTlsVerify && linkRequestsInsecure
 
         return buildJsonObject {
             put("enabled", true)

@@ -4,12 +4,13 @@ import android.Manifest
 import android.app.Activity
 import android.app.StatusBarManager
 import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -33,6 +34,7 @@ import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.InstalledAppInfo
 import com.example.singboxlite.config.PerAppMode
 import com.example.singboxlite.config.PerAppPrefs
+import com.example.singboxlite.config.SecureStorage
 import com.example.singboxlite.vpn.BoxTileService
 import com.example.singboxlite.vpn.BoxVpnService
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +45,11 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Block screenshots, screen recording, and Recents app-switcher previews
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        )
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -57,11 +64,11 @@ class MainActivity : ComponentActivity() {
 fun SingBoxScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val prefs = remember { context.getSharedPreferences("singbox_prefs", Context.MODE_PRIVATE) }
 
-    var shareInput by remember { mutableStateOf(prefs.getString("last_links", "") ?: "") }
+    var shareInput by remember { mutableStateOf(SecureStorage.loadLinks(context)) }
+    var strictTlsVerify by remember { mutableStateOf(SecureStorage.isStrictTlsVerify(context)) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
+    var statusBanner by remember { mutableStateOf<String?>("Security: DoH TLS 1.3 + AES-256 Keystore + Anti-Leak Active") }
 
     var perAppMode by remember { mutableStateOf(PerAppPrefs.getMode(context)) }
     var selectedPackages by remember { mutableStateOf(PerAppPrefs.getSelectedPackages(context)) }
@@ -81,7 +88,7 @@ fun SingBoxScreen() {
     }
 
     fun launchVpnService(configJson: String) {
-        prefs.edit().putString("last_links", shareInput).apply()
+        SecureStorage.saveLinks(context, shareInput)
         val intent = Intent(context, BoxVpnService::class.java).apply {
             action = BoxVpnService.ACTION_START
             putExtra(BoxVpnService.EXTRA_CONFIG, configJson)
@@ -93,7 +100,7 @@ fun SingBoxScreen() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            runCatching { ConfigGenerator.buildConfigFromInput(shareInput) }
+            runCatching { ConfigGenerator.buildConfigFromInput(shareInput, strictTlsVerify) }
                 .onSuccess { launchVpnService(it) }
                 .onFailure { errorMessage = it.message }
         }
@@ -111,7 +118,7 @@ fun SingBoxScreen() {
                 showPerAppDialog = false
 
                 if (isRunning && shareInput.isNotBlank()) {
-                    runCatching { ConfigGenerator.buildConfigFromInput(shareInput) }
+                    runCatching { ConfigGenerator.buildConfigFromInput(shareInput, strictTlsVerify) }
                         .onSuccess { configJson ->
                             scope.launch {
                                 context.startService(
@@ -138,7 +145,7 @@ fun SingBoxScreen() {
             .padding(16.dp)
     ) {
         Text("sing-box Lite", style = MaterialTheme.typography.headlineSmall)
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
         OutlinedTextField(
             value = shareInput,
@@ -146,7 +153,7 @@ fun SingBoxScreen() {
             label = { Text("Share link(s) or Base64 subscription") },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(140.dp)
+                .height(130.dp)
         )
 
         errorMessage?.let {
@@ -166,7 +173,32 @@ fun SingBoxScreen() {
             )
         }
 
-        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Enforce Strict TLS Cert Verification",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Switch(
+                checked = strictTlsVerify,
+                onCheckedChange = { checked ->
+                    strictTlsVerify = checked
+                    SecureStorage.setStrictTlsVerify(context, checked)
+                    statusBanner = if (checked) {
+                        "Strict TLS verification enabled (blocks self-signed MITM)."
+                    } else {
+                        "Strict TLS verification relaxed (honors link insecure=1)."
+                    }
+                }
+            )
+        }
+
+        Spacer(Modifier.height(6.dp))
 
         Button(
             onClick = {
@@ -175,7 +207,7 @@ fun SingBoxScreen() {
                         action = BoxVpnService.ACTION_STOP
                     })
                 } else {
-                    runCatching { ConfigGenerator.buildConfigFromInput(shareInput) }
+                    runCatching { ConfigGenerator.buildConfigFromInput(shareInput, strictTlsVerify) }
                         .onSuccess { configJson ->
                             val prepareIntent = VpnService.prepare(context)
                             if (prepareIntent != null) {
@@ -243,8 +275,49 @@ fun SingBoxScreen() {
             }
         }
 
-        Spacer(Modifier.height(14.dp))
-        Text("Core Logs", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(6.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                    }.onFailure {
+                        statusBanner = "Open Android Settings > Network & Internet > VPN to enable Always-on & Block without VPN."
+                    }
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = "Kill-Switch Settings",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            OutlinedButton(
+                onClick = {
+                    SecureStorage.wipeLinks(context)
+                    shareInput = ""
+                    errorMessage = null
+                    BoxVpnService.clearLogs()
+                    statusBanner = "Encrypted credentials and logs wiped from device."
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = "Wipe Secrets",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        Text("Core Logs (Redacted)", style = MaterialTheme.typography.titleMedium)
 
         LazyColumn(
             modifier = Modifier

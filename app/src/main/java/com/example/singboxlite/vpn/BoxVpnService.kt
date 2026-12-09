@@ -4,7 +4,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -16,6 +22,7 @@ import io.nekohasekai.libbox.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.net.NetworkInterface
 
 class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
@@ -31,11 +38,31 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         private val _logs = MutableStateFlow<List<String>>(emptyList())
         val logs = _logs.asStateFlow()
+
+        private val secretUriRegex = Regex(
+            """(vless|hy2|hysteria2|tuic|trojan|ss|anytls)://[^\s"']+""",
+            RegexOption.IGNORE_CASE
+        )
+        private val uuidRegex = Regex(
+            """[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"""
+        )
+
+        fun clearLogs() {
+            _logs.value = emptyList()
+        }
+
+        private fun sanitizeLog(raw: String): String =
+            raw.replace(secretUriRegex, "[REDACTED_URI]")
+                .replace(uuidRegex, "[REDACTED_UUID]")
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var commandServer: CommandServer? = null
     private var tunFd: ParcelFileDescriptor? = null
+
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var interfaceListener: InterfaceUpdateListener? = null
+    private var lastReportedInterface: String = ""
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -76,8 +103,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             server.startOrReloadService(configJson, OverrideOptions())
             commandServer = server
             setRunningState(true)
-            appendLog("INFO: sing-box tunnel started.")
-            updateNotification("Connected")
+            appendLog("INFO: Encrypted DoH + sing-box tunnel started.")
+            updateNotification("Connected (DoH Encrypted)")
         } catch (e: Exception) {
             appendLog("FATAL: ${e.message}")
             stopCore()
@@ -86,6 +113,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun stopCore() {
         try {
+            unregisterDefaultNetworkCallback()
             commandServer?.closeService()
             commandServer?.close()
             commandServer = null
@@ -105,6 +133,11 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val builder = Builder()
             .setSession("sing-box Lite")
             .setMtu(options.mtu)
+            .setBlocking(true)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
 
         var hasInet4 = false
         val inet4 = options.inet4Address
@@ -128,12 +161,17 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         applyPerAppRouting(builder)
 
+        var hasDnsServer = false
         val dnsServers = options.dnsServerAddress
         while (dnsServers.hasNext()) {
             val dnsServer = dnsServers.next()
             if (dnsServer.isNotEmpty()) {
                 builder.addDnsServer(dnsServer)
+                hasDnsServer = true
             }
+        }
+        if (!hasDnsServer && hasInet4) {
+            builder.addDnsServer("172.18.0.2")
         }
 
         val pfd = builder.establish() ?: throw IllegalStateException("Failed to establish TUN")
@@ -197,8 +235,128 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         destinationPort: Int
     ): ConnectionOwner = ConnectionOwner()
 
-    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {}
-    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {}
+    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+        interfaceListener = listener
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+        pushCurrentUnderlyingNetwork(cm, listener)
+
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                reportNetwork(cm, network, listener)
+            }
+
+            override fun onCapabilitiesChanged(
+                network: Network,
+                networkCapabilities: NetworkCapabilities
+            ) {
+                reportNetwork(cm, network, listener, networkCapabilities)
+            }
+
+            override fun onLinkPropertiesChanged(
+                network: Network,
+                linkProperties: LinkProperties
+            ) {
+                reportNetwork(cm, network, listener, linkProperties = linkProperties)
+            }
+
+            override fun onLost(network: Network) {
+                pushCurrentUnderlyingNetwork(cm, listener)
+            }
+        }
+
+        defaultNetworkCallback = callback
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                cm.registerBestMatchingNetworkCallback(request, callback, android.os.Handler(mainLooper))
+            } else {
+                cm.registerNetworkCallback(request, callback)
+            }
+        }.onFailure {
+            runCatching { cm.registerNetworkCallback(request, callback) }
+        }
+    }
+
+    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+        unregisterDefaultNetworkCallback()
+        interfaceListener = null
+    }
+
+    private fun unregisterDefaultNetworkCallback() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        defaultNetworkCallback?.let { cb ->
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        defaultNetworkCallback = null
+        lastReportedInterface = ""
+    }
+
+    private fun pushCurrentUnderlyingNetwork(
+        cm: ConnectivityManager,
+        listener: InterfaceUpdateListener
+    ) {
+        val active = cm.activeNetwork
+        val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
+        if (active != null && activeCaps != null &&
+            activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        ) {
+            reportNetwork(cm, active, listener, activeCaps)
+            return
+        }
+
+        @Suppress("DEPRECATION")
+        val fallback = cm.allNetworks.firstOrNull { net ->
+            val caps = cm.getNetworkCapabilities(net)
+            caps != null &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        }
+
+        if (fallback != null) {
+            reportNetwork(cm, fallback, listener)
+        } else {
+            lastReportedInterface = ""
+            runCatching { listener.updateDefaultInterface("", -1, false, false) }
+        }
+    }
+
+    private fun reportNetwork(
+        cm: ConnectivityManager,
+        network: Network,
+        listener: InterfaceUpdateListener,
+        capabilities: NetworkCapabilities? = cm.getNetworkCapabilities(network),
+        linkProperties: LinkProperties? = cm.getLinkProperties(network)
+    ) {
+        val lp = linkProperties ?: return
+        val caps = capabilities ?: return
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return
+
+        val ifName = lp.interfaceName ?: return
+        val ifIndex = runCatching { NetworkInterface.getByName(ifName)?.index ?: -1 }.getOrDefault(-1)
+        if (ifIndex < 0) return
+
+        val isExpensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        val isConstrained = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)
+        } else {
+            false
+        }
+
+        runCatching {
+            listener.updateDefaultInterface(ifName, ifIndex, isExpensive, isConstrained)
+            if (lastReportedInterface != ifName) {
+                lastReportedInterface = ifName
+                appendLog("INFO: Underlying network interface = $ifName (index=$ifIndex)")
+            }
+        }
+    }
+
     override fun startNeighborMonitor(listener: NeighborUpdateListener) {}
     override fun closeNeighborMonitor(listener: NeighborUpdateListener) {}
     override fun getInterfaces(): NetworkInterfaceIterator? = null
@@ -254,7 +412,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun appendLog(line: String) {
-        _logs.value = (_logs.value + line).takeLast(150)
+        _logs.value = (_logs.value + sanitizeLog(line)).takeLast(150)
     }
 
     private fun buildNotification(status: String): Notification {

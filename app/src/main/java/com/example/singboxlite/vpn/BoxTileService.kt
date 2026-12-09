@@ -1,7 +1,6 @@
 package com.example.singboxlite.vpn
 
 import android.app.PendingIntent
-import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
@@ -9,6 +8,7 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.example.singboxlite.MainActivity
 import com.example.singboxlite.config.ConfigGenerator
+import com.example.singboxlite.config.SecureStorage
 
 class BoxTileService : TileService() {
 
@@ -29,8 +29,7 @@ class BoxTileService : TileService() {
             return
         }
 
-        val prefs = getSharedPreferences("singbox_prefs", Context.MODE_PRIVATE)
-        val savedLinks = prefs.getString("last_links", "")?.trim().orEmpty()
+        val savedLinks = SecureStorage.loadLinks(this)
         val prepareIntent = VpnService.prepare(this)
 
         if (savedLinks.isEmpty() || prepareIntent != null) {
@@ -38,7 +37,8 @@ class BoxTileService : TileService() {
             return
         }
 
-        val configResult = runCatching { ConfigGenerator.buildConfigFromInput(savedLinks) }
+        val strictTls = SecureStorage.isStrictTlsVerify(this)
+        val configResult = runCatching { ConfigGenerator.buildConfigFromInput(savedLinks, strictTls) }
         configResult.onSuccess { configJson ->
             val startIntent = Intent(this, BoxVpnService::class.java).apply {
                 action = BoxVpnService.ACTION_START
@@ -53,8 +53,7 @@ class BoxTileService : TileService() {
 
     private fun syncTileState() {
         val running = BoxVpnService.isRunning.value
-        val prefs = getSharedPreferences("singbox_prefs", Context.MODE_PRIVATE)
-        val hasSavedLinks = !prefs.getString("last_links", "").isNullOrBlank()
+        val hasSavedLinks = SecureStorage.hasSavedLinks(this)
 
         when {
             running -> updateTile(Tile.STATE_ACTIVE, "Connected")
