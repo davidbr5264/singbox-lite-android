@@ -22,7 +22,7 @@ object SecureStorage {
     private const val IV_LENGTH_BYTES = 12
     private const val TAG_LENGTH_BITS = 128
 
-    private fun prefs(context: Context) =
+    internal fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private fun getOrCreateKey(): SecretKey {
@@ -103,7 +103,7 @@ object SecureStorage {
             .remove(KEY_ENCRYPTED_LINKS)
             .remove(LEGACY_PLAINTEXT_KEY)
             .remove(KEY_SELECTED_NODE)
-            .commit()
+            .apply()
     }
 
     fun getSelectedNodeTag(context: Context): String? =
@@ -112,7 +112,7 @@ object SecureStorage {
     fun setSelectedNodeTag(context: Context, tag: String?) {
         prefs(context).edit().apply {
             if (tag.isNullOrBlank()) remove(KEY_SELECTED_NODE) else putString(KEY_SELECTED_NODE, tag)
-        }.commit()
+        }.apply()
     }
 
     fun isStrictTlsVerify(context: Context): Boolean =

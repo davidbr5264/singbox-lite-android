@@ -21,11 +21,6 @@ private data class ParsedNode(
 
 object ConfigGenerator {
 
-    private val compactJson = Json {
-        prettyPrint = false
-        encodeDefaults = false
-    }
-
     private val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
     fun extractNodeSummaries(rawInput: String): List<NodeSummary> =
@@ -128,7 +123,7 @@ object ConfigGenerator {
             }
         }
 
-        return compactJson.encodeToString(JsonObject.serializer(), rootConfig)
+        return rootConfig.toString()
     }
 
     private fun buildDnsSection(proxyDomains: Set<String>): JsonObject = buildJsonObject {
@@ -201,7 +196,6 @@ object ConfigGenerator {
                 buildJsonObject {
                     putJsonArray("ip_cidr") {
                         add("172.18.0.1/32")
-                        add("fdfe:dcba:9876::1/128")
                     }
                     put("action", "reject")
                     put("method", "drop")
@@ -224,7 +218,7 @@ object ConfigGenerator {
                             buildJsonObject {
                                 putJsonArray("network") { add("udp") }
                                 putJsonArray("port") {
-                                    add(135); add(137); add(138); add(139); add(443); add(5353)
+                                    add(443); add(5353)
                                 }
                             }
                         )

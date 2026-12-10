@@ -8,6 +8,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.net.VpnService
 import android.os.Build
@@ -164,7 +165,10 @@ fun SingBoxScreen() {
     ) { }
 
     LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
@@ -175,7 +179,6 @@ fun SingBoxScreen() {
         context.startForegroundService(
             BoxVpnService.startIntent(
                 context = context,
-                links = shareInput,
                 strictTls = strictTlsVerify,
                 selectedNode = selectedNodeTag,
                 perAppMode = perAppMode,
@@ -191,18 +194,15 @@ fun SingBoxScreen() {
     }
 
     fun connectWithValidation() {
-        runCatching {
-            ConfigGenerator.buildConfigFromInput(
-                rawInput = shareInput,
-                strictTlsVerify = strictTlsVerify,
-                selectedNodeTag = selectedNodeTag
+        if (parsedNodes.isEmpty()) {
+            banner = BannerMessage(
+                "No valid vless, hy2, tuic, trojan, ss, or anytls links found.",
+                isError = true
             )
-        }.onSuccess {
-            val prepareIntent = VpnService.prepare(context)
-            if (prepareIntent != null) vpnPermissionLauncher.launch(prepareIntent) else startTunnel()
-        }.onFailure {
-            banner = BannerMessage(it.message ?: "Invalid share link", isError = true)
+            return
         }
+        val prepareIntent = VpnService.prepare(context)
+        if (prepareIntent != null) vpnPermissionLauncher.launch(prepareIntent) else startTunnel()
     }
 
     fun selectNode(tag: String?) {
@@ -212,7 +212,7 @@ fun SingBoxScreen() {
         if (isRunning && shareInput.isNotBlank()) {
             SecureStorage.saveLinks(context, shareInput)
             context.startService(
-                BoxVpnService.reloadIntent(context, shareInput, strictTlsVerify, tag)
+                BoxVpnService.reloadIntent(context, strictTlsVerify, tag)
             )
             banner = BannerMessage("Hot-switched active node -> $label")
         } else {
@@ -246,12 +246,8 @@ fun SingBoxScreen() {
                 showPerAppDialog = false
 
                 if (isRunning && shareInput.isNotBlank()) {
-                    scope.launch {
-                        context.startService(BoxVpnService.stopIntent(context))
-                        delay(400)
-                        connectWithValidation()
-                        banner = BannerMessage("Per-app routing updated and tunnel restarted.")
-                    }
+                    connectWithValidation()
+                    banner = BannerMessage("Per-app routing updated and tunnel restarted.")
                 } else {
                     banner = BannerMessage(
                         "Per-app routing saved (${PerAppPrefs.summaryText(newMode, newSelected.size)})."

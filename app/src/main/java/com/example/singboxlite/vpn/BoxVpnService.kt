@@ -3,11 +3,9 @@ package com.example.singboxlite.vpn
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.DnsResolver
 import android.net.IpPrefix
@@ -18,7 +16,6 @@ import android.net.VpnService
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
-import android.os.PowerManager
 import android.service.quicksettings.TileService
 import android.system.Os
 import com.example.singboxlite.R
@@ -42,7 +39,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
         const val ACTION_RELOAD = "ACTION_RELOAD"
-        const val EXTRA_LINKS = "EXTRA_LINKS"
         const val EXTRA_STRICT_TLS = "EXTRA_STRICT_TLS"
         const val EXTRA_SELECTED_NODE = "EXTRA_SELECTED_NODE"
         const val EXTRA_PER_APP_MODE = "EXTRA_PER_APP_MODE"
@@ -52,14 +48,12 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         fun startIntent(
             context: Context,
-            links: String,
             strictTls: Boolean,
             selectedNode: String?,
             perAppMode: PerAppMode,
             perAppPackages: Set<String>
         ): Intent = Intent(context, BoxVpnService::class.java).apply {
             action = ACTION_START
-            putExtra(EXTRA_LINKS, links)
             putExtra(EXTRA_STRICT_TLS, strictTls)
             putExtra(EXTRA_SELECTED_NODE, selectedNode)
             putExtra(EXTRA_PER_APP_MODE, perAppMode.name)
@@ -68,12 +62,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         fun reloadIntent(
             context: Context,
-            links: String,
             strictTls: Boolean,
             selectedNode: String?
         ): Intent = Intent(context, BoxVpnService::class.java).apply {
             action = ACTION_RELOAD
-            putExtra(EXTRA_LINKS, links)
             putExtra(EXTRA_STRICT_TLS, strictTls)
             putExtra(EXTRA_SELECTED_NODE, selectedNode)
         }
@@ -90,7 +82,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var commandServer: CommandServer? = null
     private var tunFd: ParcelFileDescriptor? = null
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
-    private var interfaceListener: InterfaceUpdateListener? = null
     private var lastReportedInterface: String = ""
     private var lastNotificationStatus: String = ""
 
@@ -98,10 +89,16 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var activeUnderlyingNetwork: Network? = null
     private var pendingPerAppMode: PerAppMode? = null
     private var pendingPerAppPackages: Set<String>? = null
-    private var powerReceiver: BroadcastReceiver? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "VPN Status", NotificationManager.IMPORTANCE_LOW)
+        )
+    }
 
     private fun buildConfigForIntent(intent: Intent, logFile: File): Pair<String, String?> {
-        val rawLinks = intent.getStringExtra(EXTRA_LINKS) ?: SecureStorage.loadLinks(this)
+        val rawLinks = SecureStorage.loadLinks(this)
         val strictTls = intent.getBooleanExtra(EXTRA_STRICT_TLS, SecureStorage.isStrictTlsVerify(this))
         val selectedNode = intent.getStringExtra(EXTRA_SELECTED_NODE)
             ?: SecureStorage.getSelectedNodeTag(this)
@@ -138,7 +135,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 serviceScope.launch {
                     runCatching {
                         val (updatedJson, selectedNode) = buildConfigForIntent(intent, logFile)
-                        Libbox.checkConfig(updatedJson)
                         server.startOrReloadService(updatedJson, OverrideOptions())
                         val activeLabel = selectedNode ?: "Auto (Fastest)"
                         appendLog("INFO: Switched active outbound -> $activeLabel")
@@ -160,11 +156,21 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    private fun closeActiveCore() {
+        runCatching { unregisterDefaultNetworkCallback() }
+        runCatching { commandServer?.closeService() }
+        runCatching { commandServer?.close() }
+        commandServer = null
+        runCatching { tunFd?.close() }
+        tunFd = null
+    }
+
     private fun startCore(configJson: String, logFile: File, selectedNode: String?) {
         try {
-            runCatching {
-                logFile.writeText("")
+            if (commandServer != null || tunFd != null) {
+                closeActiveCore()
             }
+            runCatching { logFile.writeText("") }
             runCatching {
                 Os.setenv("GOGC", "40", true)
                 Os.setenv("GOMEMLIMIT", "48MiB", true)
@@ -177,12 +183,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     fixAndroidStack = true
                 }
             )
-            Libbox.checkConfig(configJson)
             val server = Libbox.newCommandServer(this, this)
             server.start()
             server.startOrReloadService(configJson, OverrideOptions())
             commandServer = server
-            registerPowerStateReceiver()
             setRunningState(true)
             val activeLabel = selectedNode ?: "Auto"
             appendLog("INFO: Tunnel active ($activeLabel | 48MiB cap | TUN 1400 MTU).")
@@ -194,53 +198,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun stopCore() {
-        try {
-            unregisterPowerStateReceiver()
-            unregisterDefaultNetworkCallback()
-            commandServer?.closeService()
-            commandServer?.close()
-            commandServer = null
-            tunFd?.close()
-            tunFd = null
-        } catch (_: Exception) {
-        } finally {
-            setRunningState(false)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
-    }
-
-    private fun registerPowerStateReceiver() {
-        if (powerReceiver != null) return
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) {
-                val server = commandServer ?: return
-                if (intent?.action == PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) {
-                    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-                    if (pm?.isDeviceIdleMode == false) {
-                        runCatching {
-                            server.javaClass.methods.firstOrNull {
-                                it.name == "wake" && it.parameterCount == 0
-                            }?.invoke(server)
-                        }
-                    }
-                }
-            }
-        }
-        val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                registerReceiver(receiver, filter)
-            }
-            powerReceiver = receiver
-        }
-    }
-
-    private fun unregisterPowerStateReceiver() {
-        powerReceiver?.let { runCatching { unregisterReceiver(it) } }
-        powerReceiver = null
+        closeActiveCore()
+        setRunningState(false)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private inline fun RoutePrefixIterator.forEachNonLoopback(action: (String, Int) -> Unit) {
@@ -356,7 +317,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     ): ConnectionOwner = ConnectionOwner()
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-        interfaceListener = listener
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         pushCurrentUnderlyingNetwork(cm, listener)
 
@@ -378,7 +338,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         unregisterDefaultNetworkCallback()
-        interfaceListener = null
     }
 
     private fun unregisterDefaultNetworkCallback() {
@@ -581,12 +540,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun buildNotification(status: String): Notification {
         lastNotificationStatus = status
-        val manager = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "VPN Status", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("sing-box Lite")
             .setContentText(status)

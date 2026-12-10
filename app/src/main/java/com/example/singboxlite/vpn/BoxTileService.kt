@@ -34,7 +34,6 @@ class BoxTileService : TileService() {
         startForegroundService(
             BoxVpnService.startIntent(
                 context = this,
-                links = savedLinks,
                 strictTls = SecureStorage.isStrictTlsVerify(this),
                 selectedNode = SecureStorage.getSelectedNodeTag(this),
                 perAppMode = PerAppPrefs.getMode(this),
