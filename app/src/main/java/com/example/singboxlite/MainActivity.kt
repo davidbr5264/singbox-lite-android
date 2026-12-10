@@ -430,7 +430,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = roundedBox(
-                    fillColor = if (autoSelected) 0xFF1E293B else SURFACE_DARK,
+                    fillColor = if (autoSelected) 0xFF1E293B.toInt() else SURFACE_DARK,
                     strokeColor = if (autoSelected) ACCENT_BLUE else BORDER_MUTED,
                     strokeDp = if (autoSelected) 2 else 1
                 )
@@ -485,7 +485,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = roundedBox(
-                    fillColor = if (isSelected) 0xFF1E293B else SURFACE_DARK,
+                    fillColor = if (isSelected) 0xFF1E293B.toInt() else SURFACE_DARK,
                     strokeColor = if (isSelected) ACCENT_BLUE else BORDER_MUTED,
                     strokeDp = if (isSelected) 2 else 1
                 )
@@ -625,8 +625,7 @@ class MainActivity : Activity() {
 
     private fun refreshLogs() {
         val lines = VpnStateBridge.readRecentLogs(this)
-        logsView.text = if (lines.isEmpty()) "No warnings or errors logged." else lines.joinToString("
-")
+        logsView.text = if (lines.isEmpty()) "No warnings or errors logged." else lines.joinToString("\n")
     }
 
     private fun requestQuickSettingsTile() {
