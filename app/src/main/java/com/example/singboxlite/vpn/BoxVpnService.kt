@@ -3,11 +3,14 @@ package com.example.singboxlite.vpn
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.DnsResolver
+import android.net.IpPrefix
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -16,6 +19,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.service.quicksettings.TileService
 import android.system.Os
 import com.example.singboxlite.R
@@ -94,6 +98,11 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private var pendingPerAppMode: PerAppMode? = null
     private var pendingPerAppPackages: Set<String>? = null
+    private var powerReceiver: BroadcastReceiver? = null
+    @Volatile
+    private var isCorePaused: Boolean = false
+
+    private fun cacheDbPath(): String = File(filesDir, "cache.db").absolutePath
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -111,7 +120,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                         rawInput = rawLinks,
                         strictTlsVerify = strictTls,
                         logOutputPath = logFile.absolutePath,
-                        selectedNodeTag = selectedNode
+                        selectedNodeTag = selectedNode,
+                        cacheDbPath = cacheDbPath()
                     )
                 }.getOrElse {
                     appendLog("FATAL: ${it.message}")
@@ -136,7 +146,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                                 rawInput = rawLinks,
                                 strictTlsVerify = strictTls,
                                 logOutputPath = logFile.absolutePath,
-                                selectedNodeTag = selectedNode
+                                selectedNodeTag = selectedNode,
+                                cacheDbPath = cacheDbPath()
                             )
                             Libbox.checkConfig(updatedJson)
                             server.startOrReloadService(updatedJson, OverrideOptions())
@@ -184,6 +195,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             server.start()
             server.startOrReloadService(configJson, OverrideOptions())
             commandServer = server
+            isCorePaused = false
+            registerPowerStateReceiver()
             setRunningState(true)
             val activeLabel = selectedNode ?: "Auto"
             appendLog("INFO: Tunnel active ($activeLabel | 24MiB cap | TUN 1400 MTU).")
@@ -196,10 +209,12 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun stopCore() {
         try {
+            unregisterPowerStateReceiver()
             unregisterDefaultNetworkCallback()
             commandServer?.closeService()
             commandServer?.close()
             commandServer = null
+            isCorePaused = false
             tunFd?.close()
             tunFd = null
         } catch (_: Exception) {
@@ -210,6 +225,58 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    private fun registerPowerStateReceiver() {
+        if (powerReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> setCorePausedState(true)
+                    Intent.ACTION_SCREEN_ON -> setCorePausedState(false)
+                    PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                        if (pm != null) setCorePausedState(pm.isDeviceIdleMode)
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+            powerReceiver = receiver
+        }
+    }
+
+    private fun unregisterPowerStateReceiver() {
+        powerReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+        }
+        powerReceiver = null
+    }
+
+    private fun setCorePausedState(paused: Boolean) {
+        val server = commandServer ?: return
+        if (isCorePaused == paused) return
+        isCorePaused = paused
+        val methodName = if (paused) "pause" else "wake"
+        runCatching {
+            val method = server.javaClass.methods.firstOrNull {
+                it.name == methodName && it.parameterCount == 0
+            }
+            if (method != null) {
+                method.invoke(server)
+                appendLog("INFO: Core power state -> $methodName")
+            }
+        }
+    }
+
     override fun openTun(options: TunOptions): Int {
         val builder = Builder()
             .setSession("sing-box Lite")
@@ -217,6 +284,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
+            activeUnderlyingNetwork?.let { net ->
+                runCatching { builder.setUnderlyingNetworks(arrayOf(net)) }
+            }
         }
 
         var hasInet4 = false
@@ -235,8 +305,60 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
 
         if (options.autoRoute) {
-            if (hasInet4) builder.addRoute("0.0.0.0", 0)
-            if (hasInet6) builder.addRoute("::", 0)
+            var addedRoute4 = false
+            val route4 = options.inet4RouteAddress
+            while (route4.hasNext()) {
+                val prefix = route4.next()
+                val addr = prefix.address()
+                if (!isLoopbackAddress(addr)) {
+                    runCatching {
+                        builder.addRoute(addr, prefix.prefix())
+                        addedRoute4 = true
+                    }
+                }
+            }
+            if (!addedRoute4 && hasInet4) {
+                builder.addRoute("0.0.0.0", 0)
+            }
+
+            var addedRoute6 = false
+            val route6 = options.inet6RouteAddress
+            while (route6.hasNext()) {
+                val prefix = route6.next()
+                val addr = prefix.address()
+                if (!isLoopbackAddress(addr)) {
+                    runCatching {
+                        builder.addRoute(addr, prefix.prefix())
+                        addedRoute6 = true
+                    }
+                }
+            }
+            if (!addedRoute6 && hasInet6) {
+                builder.addRoute("::", 0)
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val exclude4 = options.inet4RouteExcludeAddress
+                while (exclude4.hasNext()) {
+                    val prefix = exclude4.next()
+                    val addr = prefix.address()
+                    if (!isLoopbackAddress(addr)) {
+                        runCatching {
+                            builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefix.prefix()))
+                        }
+                    }
+                }
+                val exclude6 = options.inet6RouteExcludeAddress
+                while (exclude6.hasNext()) {
+                    val prefix = exclude6.next()
+                    val addr = prefix.address()
+                    if (!isLoopbackAddress(addr)) {
+                        runCatching {
+                            builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), prefix.prefix()))
+                        }
+                    }
+                }
+            }
         }
 
         applyPerAppRouting(builder)
@@ -258,6 +380,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         tunFd = pfd
         return pfd.fd
     }
+
+    private fun isLoopbackAddress(address: String): Boolean =
+        address == "127.0.0.1" || address.startsWith("127.") || address == "::1"
 
     private fun applyPerAppRouting(builder: Builder) {
         val mode = pendingPerAppMode ?: PerAppPrefs.getMode(this)
@@ -342,6 +467,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         defaultNetworkCallback = null
         activeUnderlyingNetwork = null
         lastReportedInterface = ""
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && tunFd != null) {
+            runCatching { setUnderlyingNetworks(null) }
+        }
     }
 
     private fun ConnectivityManager.isPhysicalInternet(network: Network?): NetworkCapabilities? {
@@ -366,6 +494,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         } else {
             activeUnderlyingNetwork = null
             lastReportedInterface = ""
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && tunFd != null) {
+                runCatching { setUnderlyingNetworks(null) }
+            }
             runCatching { listener.updateDefaultInterface("", -1, false, false) }
         }
     }
@@ -381,7 +512,12 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val caps = capabilities ?: return
         if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return
 
+        val networkChanged = activeUnderlyingNetwork != network
         activeUnderlyingNetwork = network
+        if (networkChanged && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && tunFd != null) {
+            runCatching { setUnderlyingNetworks(arrayOf(network)) }
+        }
+
         val ifName = lp.interfaceName ?: return
         val ifIndex = runCatching { NetworkInterface.getByName(ifName)?.index ?: -1 }.getOrDefault(-1)
         if (ifIndex < 0) return

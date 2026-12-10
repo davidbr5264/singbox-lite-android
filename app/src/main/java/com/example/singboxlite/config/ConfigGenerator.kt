@@ -52,7 +52,8 @@ object ConfigGenerator {
         rawInput: String,
         strictTlsVerify: Boolean = true,
         logOutputPath: String? = null,
-        selectedNodeTag: String? = null
+        selectedNodeTag: String? = null,
+        cacheDbPath: String? = null
     ): String {
         val parsedNodes = parseAllNodes(rawInput, strictTlsVerify)
         require(parsedNodes.isNotEmpty()) {
@@ -104,6 +105,7 @@ object ConfigGenerator {
                 buildJsonObject {
                     put("type", "direct")
                     put("tag", "direct")
+                    put("network_strategy", "fallback")
                 }
             )
         }
@@ -126,29 +128,10 @@ object ConfigGenerator {
                         }
                     )
                     add(buildDohServer("remote_dns", "cloudflare-dns.com"))
-                    add(buildDohServer("remote_dns_fallback", "dns.quad9.net"))
                     add(buildHostsDnsServer())
                 }
 
                 putJsonArray("rules") {
-                    add(
-                        buildJsonObject {
-                            put("server", "hosts_dns")
-                            putJsonArray("preferred_by") { add("hosts_dns") }
-                        }
-                    )
-                    add(
-                        buildJsonObject {
-                            put("server", "remote_dns")
-                            put("clash_mode", "Global")
-                        }
-                    )
-                    add(
-                        buildJsonObject {
-                            put("server", "direct_dns")
-                            put("clash_mode", "Direct")
-                        }
-                    )
                     add(
                         buildJsonObject {
                             put("action", "predefined")
@@ -192,6 +175,7 @@ object ConfigGenerator {
                         }
                         put("mtu", 1400)
                         put("auto_route", true)
+                        put("udp_timeout", "1m")
                     }
                 )
             }
@@ -247,18 +231,6 @@ object ConfigGenerator {
                     )
                     add(
                         buildJsonObject {
-                            put("outbound", "direct")
-                            put("clash_mode", "Direct")
-                        }
-                    )
-                    add(
-                        buildJsonObject {
-                            put("outbound", "proxy")
-                            put("clash_mode", "Global")
-                        }
-                    )
-                    add(
-                        buildJsonObject {
                             putJsonArray("network") { add("udp") }
                             putJsonArray("port") { add(443) }
                             put("action", "reject")
@@ -280,9 +252,29 @@ object ConfigGenerator {
 
                 put("final", "proxy")
             }
+
+            if (!cacheDbPath.isNullOrBlank()) {
+                putJsonObject("experimental") {
+                    putJsonObject("cache_file") {
+                        put("enabled", true)
+                        put("path", cacheDbPath)
+                        put("store_dns", true)
+                    }
+                }
+            }
         }
 
         return compactJson.encodeToString(JsonObject.serializer(), rootConfig)
+    }
+
+    private fun JsonObjectBuilder.applyMobileDialOptions(isDomain: Boolean, isTcpBased: Boolean) {
+        if (isDomain) put("domain_resolver", "direct_dns")
+        put("connect_timeout", "5s")
+        put("network_strategy", "fallback")
+        if (isTcpBased) {
+            put("tcp_keep_alive", "45s")
+            put("tcp_keep_alive_interval", "15s")
+        }
     }
 
     private fun buildDohServer(tag: String, host: String): JsonObject = buildJsonObject {
@@ -408,7 +400,7 @@ object ConfigGenerator {
             put("server_port", port)
             put("uuid", uuid)
             put("packet_encoding", "xudp")
-            if (isDomain) put("domain_resolver", "direct_dns")
+            applyMobileDialOptions(isDomain = isDomain, isTcpBased = true)
             if (flow == "xtls-rprx-vision" && type.equals("tcp", ignoreCase = true) && hasTls) {
                 put("flow", flow)
             }
@@ -437,7 +429,7 @@ object ConfigGenerator {
             put("server", host)
             put("server_port", port)
             put("password", password)
-            if (isDomain) put("domain_resolver", "direct_dns")
+            applyMobileDialOptions(isDomain = isDomain, isTcpBased = false)
             if (obfs != null) {
                 putJsonObject("obfs") {
                     put("type", obfs)
@@ -461,7 +453,7 @@ object ConfigGenerator {
         val uuid = parts.getOrElse(0) { "" }
         val password = parts.getOrElse(1) { "" }
         val congestion = getParam(uri, "congestion_control") ?: "bbr"
-        val udpRelayMode = getParam(uri, "udp_relay_mode")?.takeIf { it.isNotBlank() }
+        val udpRelayMode = getParam(uri, "udp_relay_mode")?.takeIf { it.isNotBlank() } ?: "native"
 
         return buildJsonObject {
             put("type", "tuic")
@@ -471,8 +463,9 @@ object ConfigGenerator {
             put("uuid", uuid)
             if (password.isNotEmpty()) put("password", password)
             put("congestion_control", congestion)
-            if (udpRelayMode != null) put("udp_relay_mode", udpRelayMode)
-            if (isDomain) put("domain_resolver", "direct_dns")
+            put("udp_relay_mode", udpRelayMode)
+            put("heartbeat", "10s")
+            applyMobileDialOptions(isDomain = isDomain, isTcpBased = false)
             put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
         }
     }
@@ -494,7 +487,7 @@ object ConfigGenerator {
             put("server", host)
             put("server_port", port)
             put("password", password)
-            if (isDomain) put("domain_resolver", "direct_dns")
+            applyMobileDialOptions(isDomain = isDomain, isTcpBased = true)
             if (security != "none") {
                 put("tls", buildTlsBlock(uri, host, isReality = security == "reality", strictTlsVerify = strictTlsVerify))
             }
@@ -516,7 +509,7 @@ object ConfigGenerator {
         put("server", host)
         put("server_port", port)
         put("password", password)
-        if (isDomain) put("domain_resolver", "direct_dns")
+        applyMobileDialOptions(isDomain = isDomain, isTcpBased = true)
         put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
     }
 
@@ -542,7 +535,7 @@ object ConfigGenerator {
             put("server_port", port)
             put("method", parts.getOrElse(0) { "aes-256-gcm" })
             put("password", parts.getOrElse(1) { "" })
-            if (isDomain) put("domain_resolver", "direct_dns")
+            applyMobileDialOptions(isDomain = isDomain, isTcpBased = true)
         }
     }
 
