@@ -125,6 +125,10 @@ fun SingBoxScreen() {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             isForeground = event.targetState.isAtLeast(Lifecycle.State.STARTED)
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isRunning = VpnStateBridge.isRunning(context)
+                logs = VpnStateBridge.readRecentLogs(context)
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -135,6 +139,7 @@ fun SingBoxScreen() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 isRunning = intent?.getBooleanExtra(VpnStateBridge.EXTRA_RUNNING, false)
                     ?: VpnStateBridge.isRunning(context)
+                logs = VpnStateBridge.readRecentLogs(context)
             }
         }
         ContextCompat.registerReceiver(
@@ -146,11 +151,11 @@ fun SingBoxScreen() {
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
-    LaunchedEffect(isForeground) {
-        while (isForeground) {
-            isRunning = VpnStateBridge.isRunning(context)
+    // Only poll log file while tunnel is active and UI is visible (zero idle disk I/O)
+    LaunchedEffect(isForeground, isRunning) {
+        while (isForeground && isRunning) {
             logs = VpnStateBridge.readRecentLogs(context)
-            delay(750)
+            delay(1500)
         }
     }
 
@@ -182,17 +187,7 @@ fun SingBoxScreen() {
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            runCatching {
-                ConfigGenerator.buildConfigFromInput(
-                    rawInput = shareInput,
-                    strictTlsVerify = strictTlsVerify,
-                    selectedNodeTag = selectedNodeTag
-                )
-            }
-                .onSuccess { startTunnel() }
-                .onFailure { banner = BannerMessage(it.message ?: "Invalid configuration", isError = true) }
-        }
+        if (result.resultCode == Activity.RESULT_OK) startTunnel()
     }
 
     fun connectWithValidation() {
@@ -204,11 +199,7 @@ fun SingBoxScreen() {
             )
         }.onSuccess {
             val prepareIntent = VpnService.prepare(context)
-            if (prepareIntent != null) {
-                vpnPermissionLauncher.launch(prepareIntent)
-            } else {
-                startTunnel()
-            }
+            if (prepareIntent != null) vpnPermissionLauncher.launch(prepareIntent) else startTunnel()
         }.onFailure {
             banner = BannerMessage(it.message ?: "Invalid share link", isError = true)
         }
@@ -487,7 +478,11 @@ private fun ActionButtonRow(
 }
 
 @Composable
-private fun AutoNodeCard(isSelected: Boolean, onSelect: () -> Unit) {
+private fun SelectableNodeSurface(
+    isSelected: Boolean,
+    onSelect: () -> Unit,
+    content: @Composable RowScope.() -> Unit
+) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -504,28 +499,34 @@ private fun AutoNodeCard(isSelected: Boolean, onSelect: () -> Unit) {
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Auto (Lowest Latency)",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = "urltest probes every 3m and picks fastest node",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            if (isSelected) {
-                Text(
-                    text = "ACTIVE",
-                    color = MaterialTheme.colorScheme.primary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            content = content
+        )
+    }
+}
+
+@Composable
+private fun AutoNodeCard(isSelected: Boolean, onSelect: () -> Unit) {
+    SelectableNodeSurface(isSelected = isSelected, onSelect = onSelect) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Auto (Lowest Latency)",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "urltest probes every 3m and picks fastest node",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        if (isSelected) {
+            Text(
+                text = "ACTIVE",
+                color = MaterialTheme.colorScheme.primary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
     }
 }
@@ -551,65 +552,47 @@ private fun NodeCardItem(
         else -> MaterialTheme.colorScheme.error
     }
 
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onSelect),
-        shape = MaterialTheme.shapes.medium,
-        tonalElevation = if (isSelected) 4.dp else 1.dp,
-        border = BorderStroke(
-            width = if (isSelected) 1.5.dp else 1.dp,
-            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-        )
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+    SelectableNodeSurface(isSelected = isSelected, onSelect = onSelect) {
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.secondaryContainer
         ) {
-            Surface(
-                shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.secondaryContainer
-            ) {
-                Text(
-                    text = node.protocol,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                )
-            }
+            Text(
+                text = node.protocol,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+        }
 
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = node.displayName,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "${node.server}:${node.port}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = node.displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${node.server}:${node.port}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
 
-            TextButton(
-                onClick = onPing,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-            ) {
-                Text(
-                    text = pingText,
-                    color = pingColor,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
+        TextButton(
+            onClick = onPing,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = pingText,
+                color = pingColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
         }
     }
 }

@@ -23,7 +23,7 @@ object ConfigGenerator {
 
     private val compactJson = Json {
         prettyPrint = false
-        encodeDefaults = true
+        encodeDefaults = false
     }
 
     private val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
@@ -44,43 +44,6 @@ object ConfigGenerator {
         }
 
         val proxyDomains = parsedNodes.mapNotNullTo(linkedSetOf()) { it.domainHost }
-        val allOutbounds = buildJsonArray {
-            if (parsedNodes.size == 1) {
-                add(
-                    JsonObject(
-                        parsedNodes[0].outbound.toMutableMap().apply {
-                            put("tag", JsonPrimitive("proxy"))
-                        }
-                    )
-                )
-            } else {
-                val nodeTags = parsedNodes.map { it.summary.tag }
-                val effectiveDefault = selectedNodeTag?.takeIf { nodeTags.contains(it) } ?: "auto"
-                add(
-                    buildJsonObject {
-                        put("type", "selector")
-                        put("tag", "proxy")
-                        putJsonArray("outbounds") {
-                            add("auto")
-                            nodeTags.forEach { add(it) }
-                        }
-                        put("default", effectiveDefault)
-                        put("interrupt_exist_connections", true)
-                    }
-                )
-                add(buildAutoUrlTestOutbound(nodeTags))
-                parsedNodes.forEach { add(it.outbound) }
-            }
-
-            add(
-                buildJsonObject {
-                    put("type", "direct")
-                    put("tag", "direct")
-                    applyMobileDialOptions(isDomain = false, isTcpBased = false)
-                }
-            )
-        }
-
         val rootConfig = buildJsonObject {
             putJsonObject("log") {
                 put("level", "info")
@@ -106,84 +69,53 @@ object ConfigGenerator {
                 )
             }
 
-            put("outbounds", allOutbounds)
-
-            putJsonObject("route") {
-                putJsonObject("default_domain_resolver") {
-                    put("server", "local_dns")
-                }
-                put("auto_detect_interface", true)
-
-                putJsonArray("rules") {
+            putJsonArray("outbounds") {
+                if (parsedNodes.size == 1) {
                     add(
-                        buildJsonObject {
-                            putJsonArray("network") { add("udp") }
-                            putJsonArray("port") {
-                                add(135); add(137); add(138); add(139); add(5353)
+                        JsonObject(
+                            parsedNodes[0].outbound.toMutableMap().apply {
+                                put("tag", JsonPrimitive("proxy"))
                             }
-                            put("action", "reject")
-                        }
+                        )
                     )
+                } else {
+                    val nodeTags = parsedNodes.map { it.summary.tag }
+                    val effectiveDefault = selectedNodeTag?.takeIf { it in nodeTags } ?: "auto"
                     add(
                         buildJsonObject {
-                            putJsonArray("ip_cidr") {
-                                add("224.0.0.0/3")
-                                add("ff00::/8")
+                            put("type", "selector")
+                            put("tag", "proxy")
+                            putJsonArray("outbounds") {
+                                add("auto")
+                                nodeTags.forEach { add(it) }
                             }
-                            put("action", "reject")
+                            put("default", effectiveDefault)
+                            put("interrupt_exist_connections", true)
                         }
                     )
                     add(
                         buildJsonObject {
-                            putJsonArray("ip_cidr") {
-                                add("172.18.0.1/32")
-                                add("fdfe:dcba:9876::1/128")
-                            }
-                            put("action", "reject")
-                            put("method", "drop")
+                            put("type", "urltest")
+                            put("tag", "auto")
+                            putJsonArray("outbounds") { nodeTags.forEach { add(it) } }
+                            put("url", "https://1.1.1.1/generate_204")
+                            put("interval", "3m")
+                            put("tolerance", 50)
+                            put("interrupt_exist_connections", false)
                         }
                     )
-                    add(buildJsonObject { put("action", "sniff") })
-                    add(
-                        buildJsonObject {
-                            put("type", "logical")
-                            put("mode", "or")
-                            putJsonArray("rules") {
-                                add(buildJsonObject { putJsonArray("port") { add(53) } })
-                                add(buildJsonObject { putJsonArray("protocol") { add("dns") } })
-                            }
-                            put("action", "hijack-dns")
-                        }
-                    )
-                    add(
-                        buildJsonObject {
-                            putJsonArray("port") { add(853) }
-                            put("outbound", "direct")
-                        }
-                    )
-                    add(
-                        buildJsonObject {
-                            putJsonArray("network") { add("udp") }
-                            putJsonArray("port") { add(443) }
-                            put("action", "reject")
-                        }
-                    )
-                    add(
-                        buildJsonObject {
-                            put("ip_version", 6)
-                            put("action", "reject")
-                        }
-                    )
-                    add(
-                        buildJsonObject {
-                            put("outbound", "direct")
-                            put("ip_is_private", true)
-                        }
-                    )
+                    parsedNodes.forEach { add(it.outbound) }
                 }
 
-                put("final", "proxy")
+                add(
+                    buildJsonObject {
+                        put("type", "direct")
+                        put("tag", "direct")
+                    }
+                )
             }
+
+            put("route", buildRouteSection())
 
             if (!cacheDbPath.isNullOrBlank()) {
                 putJsonObject("experimental") {
@@ -201,6 +133,7 @@ object ConfigGenerator {
 
     private fun buildDnsSection(proxyDomains: Set<String>): JsonObject = buildJsonObject {
         put("strategy", "ipv4_only")
+        put("optimistic", true)
         putJsonArray("servers") {
             add(
                 buildJsonObject {
@@ -233,14 +166,8 @@ object ConfigGenerator {
                     putJsonArray("query_type") {
                         add("SVCB")
                         add("HTTPS")
+                        add("AAAA")
                     }
-                }
-            )
-            add(
-                buildJsonObject {
-                    put("action", "predefined")
-                    put("rcode", "NOERROR")
-                    putJsonArray("query_type") { add("AAAA") }
                 }
             )
             add(
@@ -250,36 +177,98 @@ object ConfigGenerator {
                         add(".lan")
                         add(".local")
                     }
-                }
-            )
-            if (proxyDomains.isNotEmpty()) {
-                add(
-                    buildJsonObject {
-                        put("server", "local_dns")
+                    if (proxyDomains.isNotEmpty()) {
                         putJsonArray("domain") {
                             proxyDomains.forEach { add(it) }
                         }
                     }
-                )
-            }
+                }
+            )
         }
 
         put("final", "remote_dns")
     }
 
-    private fun buildAutoUrlTestOutbound(nodeTags: List<String>): JsonObject = buildJsonObject {
-        put("type", "urltest")
-        put("tag", "auto")
-        putJsonArray("outbounds") {
-            nodeTags.forEach { add(it) }
+    private fun buildRouteSection(): JsonObject = buildJsonObject {
+        putJsonObject("default_domain_resolver") {
+            put("server", "local_dns")
         }
-        put("url", "https://1.1.1.1/generate_204")
-        put("interval", "3m")
-        put("tolerance", 50)
-        put("interrupt_exist_connections", false)
+        put("auto_detect_interface", true)
+
+        putJsonArray("rules") {
+            // 1. Drop packets targeting TUN interface own addresses to prevent routing loops
+            add(
+                buildJsonObject {
+                    putJsonArray("ip_cidr") {
+                        add("172.18.0.1/32")
+                        add("fdfe:dcba:9876::1/128")
+                    }
+                    put("action", "reject")
+                    put("method", "drop")
+                }
+            )
+            // 2. Reject IPv6 traffic early (prevents IPv6 leaks & IPv6 multicast noise)
+            add(
+                buildJsonObject {
+                    put("ip_version", 6)
+                    put("action", "reject")
+                }
+            )
+            // 3. Reject UDP discovery/mDNS, QUIC (UDP/443 -> forces HTTP/2 TCP), and IPv4 multicast
+            add(
+                buildJsonObject {
+                    put("type", "logical")
+                    put("mode", "or")
+                    putJsonArray("rules") {
+                        add(
+                            buildJsonObject {
+                                putJsonArray("network") { add("udp") }
+                                putJsonArray("port") {
+                                    add(135); add(137); add(138); add(139); add(443); add(5353)
+                                }
+                            }
+                        )
+                        add(
+                            buildJsonObject {
+                                putJsonArray("ip_cidr") { add("224.0.0.0/3") }
+                            }
+                        )
+                    }
+                    put("action", "reject")
+                }
+            )
+            // 4. Sniff protocols & hijack plain DNS to sing-box DNS engine
+            add(buildJsonObject { put("action", "sniff") })
+            add(
+                buildJsonObject {
+                    put("type", "logical")
+                    put("mode", "or")
+                    putJsonArray("rules") {
+                        add(buildJsonObject { putJsonArray("port") { add(53) } })
+                        add(buildJsonObject { putJsonArray("protocol") { add("dns") } })
+                    }
+                    put("action", "hijack-dns")
+                }
+            )
+            // 5. Reject external DNS-over-TLS (port 853) to prevent unproxied DNS leaks
+            add(
+                buildJsonObject {
+                    putJsonArray("port") { add(853) }
+                    put("action", "reject")
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("ip_is_private", true)
+                    put("outbound", "direct")
+                }
+            )
+        }
+
+        put("final", "proxy")
     }
 
-    private fun JsonObjectBuilder.applyMobileDialOptions(isDomain: Boolean, isTcpBased: Boolean) {
+    private fun JsonObjectBuilder.applyDialOptions(isDomain: Boolean, isTcpBased: Boolean) {
         put("connect_timeout", "5s")
         if (isDomain) put("domain_resolver", "local_dns")
         if (isTcpBased) {
@@ -383,7 +372,7 @@ object ConfigGenerator {
             put("server_port", port)
             put("uuid", uuid)
             put("packet_encoding", "xudp")
-            applyMobileDialOptions(isDomain = isDomain, isTcpBased = true)
+            applyDialOptions(isDomain = isDomain, isTcpBased = true)
             if (flow == "xtls-rprx-vision" && type.equals("tcp", ignoreCase = true) && hasTls) {
                 put("flow", flow)
             }
@@ -404,7 +393,6 @@ object ConfigGenerator {
         strictTlsVerify: Boolean
     ): JsonObject {
         val obfs = getParam(uri, "obfs")?.takeIf { it.isNotBlank() && !it.equals("none", ignoreCase = true) }
-        val obfsPassword = getParam(uri, "obfs-password").orEmpty()
 
         return buildJsonObject {
             put("type", "hysteria2")
@@ -412,11 +400,11 @@ object ConfigGenerator {
             put("server", host)
             put("server_port", port)
             put("password", password)
-            applyMobileDialOptions(isDomain = isDomain, isTcpBased = false)
+            applyDialOptions(isDomain = isDomain, isTcpBased = false)
             if (obfs != null) {
                 putJsonObject("obfs") {
                     put("type", obfs)
-                    put("password", obfsPassword)
+                    put("password", getParam(uri, "obfs-password").orEmpty())
                 }
             }
             put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
@@ -433,22 +421,19 @@ object ConfigGenerator {
         strictTlsVerify: Boolean
     ): JsonObject {
         val parts = userInfo.split(":", limit = 2)
-        val uuid = parts.getOrElse(0) { "" }
         val password = parts.getOrElse(1) { "" }
-        val congestion = getParam(uri, "congestion_control") ?: "bbr"
-        val udpRelayMode = getParam(uri, "udp_relay_mode")?.takeIf { it.isNotBlank() } ?: "native"
 
         return buildJsonObject {
             put("type", "tuic")
             put("tag", tag)
             put("server", host)
             put("server_port", port)
-            put("uuid", uuid)
+            put("uuid", parts.getOrElse(0) { "" })
             if (password.isNotEmpty()) put("password", password)
-            put("congestion_control", congestion)
-            put("udp_relay_mode", udpRelayMode)
+            put("congestion_control", getParam(uri, "congestion_control") ?: "bbr")
+            put("udp_relay_mode", getParam(uri, "udp_relay_mode")?.takeIf { it.isNotBlank() } ?: "native")
             put("heartbeat", "10s")
-            applyMobileDialOptions(isDomain = isDomain, isTcpBased = false)
+            applyDialOptions(isDomain = isDomain, isTcpBased = false)
             put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
         }
     }
@@ -470,7 +455,7 @@ object ConfigGenerator {
             put("server", host)
             put("server_port", port)
             put("password", password)
-            applyMobileDialOptions(isDomain = isDomain, isTcpBased = true)
+            applyDialOptions(isDomain = isDomain, isTcpBased = true)
             if (security != "none") {
                 put("tls", buildTlsBlock(uri, host, isReality = security == "reality", strictTlsVerify = strictTlsVerify))
             }
@@ -492,7 +477,7 @@ object ConfigGenerator {
         put("server", host)
         put("server_port", port)
         put("password", password)
-        applyMobileDialOptions(isDomain = isDomain, isTcpBased = true)
+        applyDialOptions(isDomain = isDomain, isTcpBased = true)
         put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
     }
 
@@ -518,7 +503,7 @@ object ConfigGenerator {
             put("server_port", port)
             put("method", parts.getOrElse(0) { "aes-256-gcm" })
             put("password", parts.getOrElse(1) { "" })
-            applyMobileDialOptions(isDomain = isDomain, isTcpBased = true)
+            applyDialOptions(isDomain = isDomain, isTcpBased = true)
         }
     }
 
