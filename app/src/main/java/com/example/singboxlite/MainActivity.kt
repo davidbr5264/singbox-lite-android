@@ -2,6 +2,7 @@ package com.example.singboxlite
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.StatusBarManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -9,39 +10,34 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.Editable
+import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.InstalledAppInfo
 import com.example.singboxlite.config.NodeSummary
@@ -51,134 +47,511 @@ import com.example.singboxlite.config.SecureStorage
 import com.example.singboxlite.vpn.BoxTileService
 import com.example.singboxlite.vpn.BoxVpnService
 import com.example.singboxlite.vpn.VpnStateBridge
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 import java.net.Socket
 
-private data class BannerMessage(val text: String, val isError: Boolean = false)
+class MainActivity : Activity() {
 
-class MainActivity : ComponentActivity() {
+    companion object {
+        private const val REQ_VPN_PERMISSION = 1001
+        private const val REQ_POST_NOTIFICATIONS = 1002
+
+        private const val BG_DARK = 0xFF121212.toInt()
+        private const val SURFACE_DARK = 0xFF1E1E1E.toInt()
+        private const val BORDER_MUTED = 0xFF3A3A3A.toInt()
+        private const val ACCENT_BLUE = 0xFF8AB4F8.toInt()
+        private const val TEXT_PRIMARY = 0xFFEDEDED.toInt()
+        private const val TEXT_SECONDARY = 0xFFA5A5A5.toInt()
+        private const val ERROR_RED = 0xFFF28B82.toInt()
+        private const val PING_GREEN = 0xFF81C995.toInt()
+        private const val PING_AMBER = 0xFFFDD663.toInt()
+    }
+
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var logPollJob: Job? = null
+    private var isForeground = false
+
+    private var shareInput: String = ""
+    private var strictTlsVerify: Boolean = true
+    private var selectedNodeTag: String? = null
+    private var perAppMode: PerAppMode = PerAppMode.ALL
+    private var selectedPackages: Set<String> = emptySet()
+    private var isRunning: Boolean = false
+    private var parsedNodes: List<NodeSummary> = emptyList()
+    private val latencyMap = mutableMapOf<String, Int>()
+    private var isPingingAll: Boolean = false
+
+    private lateinit var linkInput: EditText
+    private lateinit var bannerView: TextView
+    private lateinit var strictTlsSwitch: Switch
+    private lateinit var connectBtn: Button
+    private lateinit var perAppBtn: Button
+    private lateinit var nodesHeaderRow: LinearLayout
+    private lateinit var nodesTitleView: TextView
+    private lateinit var pingAllBtn: Button
+    private lateinit var nodesContainer: LinearLayout
+    private lateinit var logsView: TextView
+
+    private val vpnStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            isRunning = intent?.getBooleanExtra(VpnStateBridge.EXTRA_RUNNING, false)
+                ?: VpnStateBridge.isRunning(this@MainActivity)
+            updateConnectionUi()
+            refreshLogs()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
         )
-        setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    SingBoxScreen()
-                }
-            }
-        }
-    }
-}
+        window.statusBarColor = BG_DARK
+        window.navigationBarColor = BG_DARK
 
-private suspend fun measureTcpPingMs(host: String, port: Int, timeoutMs: Int = 3000): Int =
-    withContext(Dispatchers.IO) {
-        runCatching {
-            val start = SystemClock.elapsedRealtime()
-            Socket().use { it.connect(InetSocketAddress(host, port), timeoutMs) }
-            (SystemClock.elapsedRealtime() - start).toInt().coerceAtLeast(1)
-        }.getOrDefault(-1)
-    }
+        shareInput = SecureStorage.loadLinks(this)
+        strictTlsVerify = SecureStorage.isStrictTlsVerify(this)
+        selectedNodeTag = SecureStorage.getSelectedNodeTag(this)
+        perAppMode = PerAppPrefs.getMode(this)
+        selectedPackages = PerAppPrefs.getSelectedPackages(this)
+        isRunning = VpnStateBridge.isRunning(this)
 
-@Composable
-fun SingBoxScreen() {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
+        setContentView(buildRootView())
+        reparseNodes(initial = true)
+        updateConnectionUi()
+        refreshLogs()
 
-    var shareInput by remember { mutableStateOf(SecureStorage.loadLinks(context)) }
-    var strictTlsVerify by remember { mutableStateOf(SecureStorage.isStrictTlsVerify(context)) }
-    var selectedNodeTag by remember { mutableStateOf(SecureStorage.getSelectedNodeTag(context)) }
-    var banner by remember {
-        mutableStateOf(BannerMessage("Security: DoH TLS 1.3 + AES-256 Keystore + Anti-Leak Active"))
-    }
-
-    var perAppMode by remember { mutableStateOf(PerAppPrefs.getMode(context)) }
-    var selectedPackages by remember { mutableStateOf(PerAppPrefs.getSelectedPackages(context)) }
-    var showPerAppDialog by remember { mutableStateOf(false) }
-
-    var isRunning by remember { mutableStateOf(VpnStateBridge.isRunning(context)) }
-    var logs by remember { mutableStateOf(VpnStateBridge.readRecentLogs(context)) }
-    var isForeground by remember { mutableStateOf(true) }
-
-    val parsedNodes = remember(shareInput) {
-        runCatching { ConfigGenerator.extractNodeSummaries(shareInput) }.getOrDefault(emptyList())
-    }
-    var latencyMap by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
-    var isPingingAll by remember { mutableStateOf(false) }
-
-    LaunchedEffect(parsedNodes) {
-        if (selectedNodeTag != null && parsedNodes.none { it.tag == selectedNodeTag }) {
-            selectedNodeTag = null
-            SecureStorage.setSelectedNodeTag(context, null)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
         }
     }
 
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            isForeground = event.targetState.isAtLeast(Lifecycle.State.STARTED)
-            if (event == Lifecycle.Event.ON_RESUME) {
-                isRunning = VpnStateBridge.isRunning(context)
-                logs = VpnStateBridge.readRecentLogs(context)
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    DisposableEffect(context) {
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context?, intent: Intent?) {
-                isRunning = intent?.getBooleanExtra(VpnStateBridge.EXTRA_RUNNING, false)
-                    ?: VpnStateBridge.isRunning(context)
-                logs = VpnStateBridge.readRecentLogs(context)
-            }
-        }
+    override fun onStart() {
+        super.onStart()
+        isForeground = true
         ContextCompat.registerReceiver(
-            context,
-            receiver,
+            this,
+            vpnStateReceiver,
             IntentFilter(VpnStateBridge.ACTION_VPN_STATE_CHANGED),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
-        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+        startLogPolling()
     }
 
-    // Only poll log file while tunnel is active and UI is visible (zero idle disk I/O)
-    LaunchedEffect(isForeground, isRunning) {
-        while (isForeground && isRunning) {
-            logs = VpnStateBridge.readRecentLogs(context)
-            delay(1500)
+    override fun onResume() {
+        super.onResume()
+        isRunning = VpnStateBridge.isRunning(this)
+        updateConnectionUi()
+        refreshLogs()
+    }
+
+    override fun onStop() {
+        isForeground = false
+        logPollJob?.cancel()
+        runCatching { unregisterReceiver(vpnStateReceiver) }
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        uiScope.cancel()
+        super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VPN_PERMISSION && resultCode == RESULT_OK) {
+            startTunnel()
         }
     }
 
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { }
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    private fun roundedBox(fillColor: Int, strokeColor: Int, strokeDp: Int = 1, radiusDp: Int = 10): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fillColor)
+            setStroke(dp(strokeDp), strokeColor)
+            cornerRadius = dp(radiusDp).toFloat()
+        }
+
+    private fun buildRootView(): View {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(BG_DARK)
+            isFillViewport = true
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(24))
+        }
+
+        root.addView(TextView(this).apply {
+            text = "sing-box Lite"
+            setTextColor(TEXT_PRIMARY)
+            textSize = 21f
+            setTypeface(null, Typeface.BOLD)
+        })
+
+        linkInput = EditText(this).apply {
+            hint = "Share link(s) or Base64 subscription"
+            setHintTextColor(TEXT_SECONDARY)
+            setTextColor(TEXT_PRIMARY)
+            textSize = 13f
+            minLines = 3
+            maxLines = 5
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            background = roundedBox(SURFACE_DARK, BORDER_MUTED)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setText(shareInput)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    shareInput = s?.toString().orEmpty()
+                    reparseNodes(initial = false)
+                }
+            })
+        }
+        root.addView(linkInput, marginParams(top = 10))
+
+        bannerView = TextView(this).apply {
+            text = "Security: DoH TLS 1.3 + AES-256 Keystore + Anti-Leak Active"
+            setTextColor(ACCENT_BLUE)
+            textSize = 12f
+        }
+        root.addView(bannerView, marginParams(top = 8))
+
+        val tlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(this@MainActivity).apply {
+                text = "Enforce Strict TLS Cert Verification"
+                setTextColor(TEXT_PRIMARY)
+                textSize = 13f
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+            strictTlsSwitch = Switch(this@MainActivity).apply {
+                isChecked = strictTlsVerify
+                setOnCheckedChangeListener { _, checked ->
+                    strictTlsVerify = checked
+                    SecureStorage.setStrictTlsVerify(this@MainActivity, checked)
+                    setBanner(
+                        if (checked) "Strict TLS verification enabled (blocks self-signed MITM)."
+                        else "Strict TLS verification relaxed (honors link insecure=1)."
+                    )
+                }
+            }
+            addView(strictTlsSwitch)
+        }
+        root.addView(tlsRow, marginParams(top = 8))
+
+        connectBtn = Button(this).apply {
+            text = "Connect"
+            isAllCaps = false
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                if (isRunning) {
+                    startService(BoxVpnService.stopIntent(this@MainActivity))
+                } else {
+                    connectWithValidation()
+                }
+            }
+        }
+        root.addView(connectBtn, marginParams(top = 8))
+
+        perAppBtn = makeActionButton("Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}") {
+            showPerAppDialog()
+        }
+        val tileBtn = makeActionButton("Status Bar Tile") {
+            requestQuickSettingsTile()
+        }
+        root.addView(makeActionRow(perAppBtn, tileBtn), marginParams(top = 6))
+
+        val killSwitchBtn = makeActionButton("Kill-Switch Settings") {
+            runCatching { startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
+                .onFailure {
+                    setBanner("Open Android Settings > Network & Internet > VPN to enable Always-on & Block without VPN.")
+                }
+        }
+        val wipeBtn = makeActionButton("Wipe Secrets") {
+            SecureStorage.wipeLinks(this)
+            shareInput = ""
+            linkInput.setText("")
+            selectedNodeTag = null
+            latencyMap.clear()
+            VpnStateBridge.clearLogs(this)
+            logsView.text = "No warnings or errors logged."
+            setBanner("Encrypted credentials and logs wiped from device.")
+        }
+        root.addView(makeActionRow(killSwitchBtn, wipeBtn), marginParams(top = 6))
+
+        nodesHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+
+            nodesTitleView = TextView(this@MainActivity).apply {
+                setTextColor(TEXT_PRIMARY)
+                textSize = 16f
+                setTypeface(null, Typeface.BOLD)
+            }
+            addView(nodesTitleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+            pingAllBtn = Button(this@MainActivity).apply {
+                text = "Ping All"
+                isAllCaps = false
+                textSize = 12f
+                background = null
+                setTextColor(ACCENT_BLUE)
+                setOnClickListener { pingAllNodes() }
+            }
+            addView(pingAllBtn)
+        }
+        root.addView(nodesHeaderRow, marginParams(top = 10))
+
+        nodesContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        root.addView(nodesContainer)
+
+        root.addView(TextView(this).apply {
+            text = "Core Logs (Redacted)"
+            setTextColor(TEXT_PRIMARY)
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+        }, marginParams(top = 14))
+
+        logsView = TextView(this).apply {
+            setTextColor(TEXT_SECONDARY)
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedBox(SURFACE_DARK, BORDER_MUTED)
+        }
+        root.addView(logsView, marginParams(top = 6))
+
+        scroll.addView(root)
+        return scroll
+    }
+
+    private fun marginParams(top: Int = 0, bottom: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(top)
+            bottomMargin = dp(bottom)
+        }
+
+    private fun makeActionButton(label: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 12.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(ACCENT_BLUE)
+            background = roundedBox(SURFACE_DARK, BORDER_MUTED, strokeDp = 1, radiusDp = 20)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setOnClickListener { onClick() }
+        }
+
+    private fun makeActionRow(left: Button, right: Button): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            })
+            addView(right, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(4)
+            })
+        }
+
+    private fun setBanner(message: String, isError: Boolean = false) {
+        bannerView.text = message
+        bannerView.setTextColor(if (isError) ERROR_RED else ACCENT_BLUE)
+        bannerView.visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun updateConnectionUi() {
+        connectBtn.text = if (isRunning) "Disconnect" else "Connect"
+        connectBtn.background = roundedBox(
+            fillColor = if (isRunning) 0xFF3B1E1E.toInt() else ACCENT_BLUE,
+            strokeColor = if (isRunning) ERROR_RED else ACCENT_BLUE,
+            strokeDp = 1,
+            radiusDp = 22
+        )
+        connectBtn.setTextColor(if (isRunning) ERROR_RED else 0xFF101418.toInt())
+    }
+
+    private fun reparseNodes(initial: Boolean) {
+        parsedNodes = runCatching { ConfigGenerator.extractNodeSummaries(shareInput) }.getOrDefault(emptyList())
+        if (selectedNodeTag != null && parsedNodes.none { it.tag == selectedNodeTag }) {
+            selectedNodeTag = null
+            SecureStorage.setSelectedNodeTag(this, null)
+        }
+        if (!initial && bannerView.currentTextColor == ERROR_RED) {
+            setBanner("")
+        }
+        renderNodeList()
+    }
+
+    private fun renderNodeList() {
+        nodesContainer.removeAllViews()
+        if (parsedNodes.isEmpty()) {
+            nodesHeaderRow.visibility = View.GONE
+            return
+        }
+
+        nodesHeaderRow.visibility = View.VISIBLE
+        nodesTitleView.text = "Nodes (${parsedNodes.size})"
+        pingAllBtn.isEnabled = !isPingingAll
+        pingAllBtn.text = if (isPingingAll) "Pinging..." else "Ping All"
+
+        if (parsedNodes.size > 1) {
+            val autoSelected = selectedNodeTag == null
+            val autoCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedBox(
+                    fillColor = if (autoSelected) 0xFF1E293B else SURFACE_DARK,
+                    strokeColor = if (autoSelected) ACCENT_BLUE else BORDER_MUTED,
+                    strokeDp = if (autoSelected) 2 else 1
+                )
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setOnClickListener { selectNode(null) }
+
+                val col = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Auto (Lowest Latency)"
+                        setTextColor(TEXT_PRIMARY)
+                        textSize = 14f
+                        setTypeface(null, Typeface.BOLD)
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = "urltest probes every 3m and picks fastest node"
+                        setTextColor(TEXT_SECONDARY)
+                        textSize = 12f
+                    })
+                }
+                addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                if (autoSelected) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "ACTIVE"
+                        setTextColor(ACCENT_BLUE)
+                        textSize = 11f
+                        setTypeface(null, Typeface.BOLD)
+                    })
+                }
+            }
+            nodesContainer.addView(autoCard, marginParams(top = 6))
+        }
+
+        for (node in parsedNodes) {
+            val isSelected = parsedNodes.size == 1 || selectedNodeTag == node.tag
+            val pingMs = latencyMap[node.tag]
+            val pingText = when {
+                pingMs == null -> "Ping"
+                pingMs < 0 -> "Timeout"
+                else -> "${pingMs} ms"
+            }
+            val pingColor = when {
+                pingMs == null -> ACCENT_BLUE
+                pingMs < 0 -> ERROR_RED
+                pingMs < 150 -> PING_GREEN
+                pingMs < 350 -> PING_AMBER
+                else -> ERROR_RED
+            }
+
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedBox(
+                    fillColor = if (isSelected) 0xFF1E293B else SURFACE_DARK,
+                    strokeColor = if (isSelected) ACCENT_BLUE else BORDER_MUTED,
+                    strokeDp = if (isSelected) 2 else 1
+                )
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                if (parsedNodes.size > 1) {
+                    setOnClickListener { selectNode(node.tag) }
+                }
+
+                addView(TextView(this@MainActivity).apply {
+                    text = node.protocol
+                    setTextColor(ACCENT_BLUE)
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                    background = roundedBox(0xFF283548.toInt(), ACCENT_BLUE, strokeDp = 1, radiusDp = 6)
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
+                })
+
+                val infoCol = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(8), 0, dp(6), 0)
+                    addView(TextView(this@MainActivity).apply {
+                        text = node.displayName
+                        setTextColor(TEXT_PRIMARY)
+                        textSize = 13.5f
+                        setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = "${node.server}:${node.port}"
+                        setTextColor(TEXT_SECONDARY)
+                        textSize = 11.5f
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                }
+                addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                addView(Button(this@MainActivity).apply {
+                    text = pingText
+                    isAllCaps = false
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(pingColor)
+                    background = null
+                    minimumWidth = 0
+                    minWidth = 0
+                    setPadding(dp(6), dp(4), dp(4), dp(4))
+                    setOnClickListener {
+                        uiScope.launch {
+                            latencyMap[node.tag] = measureTcpPingMs(node.server, node.port)
+                            renderNodeList()
+                        }
+                    }
+                })
+            }
+            nodesContainer.addView(card, marginParams(top = 6))
         }
     }
 
-    fun startTunnel() {
-        SecureStorage.saveLinks(context, shareInput)
-        SecureStorage.setSelectedNodeTag(context, selectedNodeTag)
-        context.startForegroundService(
+    private fun startTunnel() {
+        SecureStorage.saveLinks(this, shareInput)
+        SecureStorage.setSelectedNodeTag(this, selectedNodeTag)
+        startForegroundService(
             BoxVpnService.startIntent(
-                context = context,
+                context = this,
                 strictTls = strictTlsVerify,
                 selectedNode = selectedNodeTag,
                 perAppMode = perAppMode,
@@ -187,586 +560,291 @@ fun SingBoxScreen() {
         )
     }
 
-    val vpnPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) startTunnel()
-    }
-
-    fun connectWithValidation() {
+    @Suppress("DEPRECATION")
+    private fun connectWithValidation() {
         if (parsedNodes.isEmpty()) {
-            banner = BannerMessage(
-                "No valid vless, hy2, tuic, trojan, ss, or anytls links found.",
-                isError = true
-            )
+            setBanner("No valid vless, hy2, tuic, trojan, ss, or anytls links found.", isError = true)
             return
         }
-        val prepareIntent = VpnService.prepare(context)
-        if (prepareIntent != null) vpnPermissionLauncher.launch(prepareIntent) else startTunnel()
-    }
-
-    fun selectNode(tag: String?) {
-        selectedNodeTag = tag
-        SecureStorage.setSelectedNodeTag(context, tag)
-        val label = tag ?: "Auto (Fastest)"
-        if (isRunning && shareInput.isNotBlank()) {
-            SecureStorage.saveLinks(context, shareInput)
-            context.startService(
-                BoxVpnService.reloadIntent(context, strictTlsVerify, tag)
-            )
-            banner = BannerMessage("Hot-switched active node -> $label")
+        val prepareIntent = VpnService.prepare(this)
+        if (prepareIntent != null) {
+            startActivityForResult(prepareIntent, REQ_VPN_PERMISSION)
         } else {
-            banner = BannerMessage("Selected outbound: $label")
+            startTunnel()
         }
     }
 
-    fun pingAllNodes() {
+    private fun selectNode(tag: String?) {
+        selectedNodeTag = tag
+        SecureStorage.setSelectedNodeTag(this, tag)
+        val label = tag ?: "Auto (Fastest)"
+        if (isRunning && shareInput.isNotBlank()) {
+            SecureStorage.saveLinks(this, shareInput)
+            startService(BoxVpnService.reloadIntent(this, strictTlsVerify, tag))
+            setBanner("Hot-switched active node -> $label")
+        } else {
+            setBanner("Selected outbound: $label")
+        }
+        renderNodeList()
+    }
+
+    private fun pingAllNodes() {
         if (parsedNodes.isEmpty() || isPingingAll) return
-        scope.launch {
+        uiScope.launch {
             isPingingAll = true
+            renderNodeList()
             val results = coroutineScope {
                 parsedNodes.map { node ->
                     async { node.tag to measureTcpPingMs(node.server, node.port) }
                 }.awaitAll()
             }
-            latencyMap = latencyMap + results
+            latencyMap.putAll(results)
             isPingingAll = false
+            renderNodeList()
         }
     }
 
-    if (showPerAppDialog) {
-        PerAppRoutingDialog(
-            initialMode = perAppMode,
-            initialSelected = selectedPackages,
-            onDismiss = { showPerAppDialog = false },
-            onSave = { newMode, newSelected ->
-                perAppMode = newMode
-                selectedPackages = newSelected
-                PerAppPrefs.saveSettings(context, newMode, newSelected)
-                showPerAppDialog = false
+    private suspend fun measureTcpPingMs(host: String, port: Int, timeoutMs: Int = 3000): Int =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val start = SystemClock.elapsedRealtime()
+                Socket().use { it.connect(InetSocketAddress(host, port), timeoutMs) }
+                (SystemClock.elapsedRealtime() - start).toInt().coerceAtLeast(1)
+            }.getOrDefault(-1)
+        }
 
+    private fun startLogPolling() {
+        logPollJob?.cancel()
+        logPollJob = uiScope.launch {
+            while (isActive && isForeground) {
+                refreshLogs()
+                delay(1500)
+            }
+        }
+    }
+
+    private fun refreshLogs() {
+        val lines = VpnStateBridge.readRecentLogs(this)
+        logsView.text = if (lines.isEmpty()) "No warnings or errors logged." else lines.joinToString("
+")
+    }
+
+    private fun requestQuickSettingsTile() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getSystemService(StatusBarManager::class.java)?.requestAddTileService(
+                ComponentName(this, BoxTileService::class.java),
+                "sing-box VPN",
+                Icon.createWithResource(this, R.drawable.ic_vpn_tile),
+                mainExecutor
+            ) { resultCode ->
+                setBanner(
+                    when (resultCode) {
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
+                            "Added 'sing-box VPN' to Quick Settings."
+                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
+                            "'sing-box VPN' is already in Quick Settings."
+                        else ->
+                            "Pull down status bar, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings."
+                    }
+                )
+            }
+        } else {
+            setBanner("Pull down status bar twice, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings.")
+        }
+    }
+
+    private fun showPerAppDialog() {
+        var draftMode = perAppMode
+        val draftSelected = selectedPackages.toMutableSet()
+        var query = ""
+        var showSystem = false
+        var allApps: List<InstalledAppInfo> = emptyList()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+        }
+
+        val descText = TextView(this).apply {
+            setTextColor(TEXT_SECONDARY)
+            textSize = 12f
+        }
+
+        fun updateDesc() {
+            descText.text = when (draftMode) {
+                PerAppMode.ALL -> "All device traffic routes through sing-box."
+                PerAppMode.INCLUDE -> "Only checked apps use sing-box; all other apps connect directly."
+                PerAppMode.EXCLUDE -> "Checked apps bypass sing-box directly; all other apps use sing-box."
+            }
+        }
+        updateDesc()
+
+        val radioGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+        }
+        PerAppMode.entries.forEach { mode ->
+            val rb = RadioButton(this).apply {
+                id = View.generateViewId()
+                text = mode.label
+                textSize = 12f
+                setTextColor(TEXT_PRIMARY)
+                isChecked = mode == draftMode
+                tag = mode
+            }
+            radioGroup.addView(rb, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        root.addView(radioGroup)
+        root.addView(descText, marginParams(top = 4, bottom = 6))
+
+        val filterSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (draftMode == PerAppMode.ALL) View.GONE else View.VISIBLE
+        }
+
+        val searchBox = EditText(this).apply {
+            hint = "Search app name or package"
+            setHintTextColor(TEXT_SECONDARY)
+            setTextColor(TEXT_PRIMARY)
+            textSize = 13f
+            isSingleLine = true
+            background = roundedBox(SURFACE_DARK, BORDER_MUTED)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        filterSection.addView(searchBox)
+
+        val controlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val sysCheck = CheckBox(this).apply {
+            text = "System"
+            textSize = 12f
+            setTextColor(TEXT_PRIMARY)
+        }
+        val selectShownBtn = Button(this).apply {
+            text = "Select Shown"
+            isAllCaps = false
+            textSize = 11.5f
+            background = null
+            setTextColor(ACCENT_BLUE)
+        }
+        val clearBtn = Button(this).apply {
+            text = "Clear (${draftSelected.size})"
+            isAllCaps = false
+            textSize = 11.5f
+            background = null
+            setTextColor(ACCENT_BLUE)
+        }
+        controlsRow.addView(sysCheck, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        controlsRow.addView(selectShownBtn)
+        controlsRow.addView(clearBtn)
+        filterSection.addView(controlsRow)
+
+        val appListScroll = ScrollView(this)
+        val appListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        appListScroll.addView(appListContainer)
+        filterSection.addView(appListScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(280)))
+        root.addView(filterSection)
+
+        var currentFiltered: List<InstalledAppInfo> = emptyList()
+
+        fun renderApps() {
+            clearBtn.text = "Clear (${draftSelected.size})"
+            appListContainer.removeAllViews()
+            if (allApps.isEmpty()) {
+                appListContainer.addView(TextView(this).apply {
+                    text = "Loading installed apps..."
+                    setTextColor(TEXT_SECONDARY)
+                    setPadding(dp(8), dp(12), dp(8), dp(12))
+                })
+                return
+            }
+            val q = query.trim().lowercase()
+            currentFiltered = allApps
+                .filter { app ->
+                    (showSystem || !app.isSystemApp || draftSelected.contains(app.packageName)) &&
+                        (q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q))
+                }
+                .sortedWith(
+                    compareByDescending<InstalledAppInfo> { draftSelected.contains(it.packageName) }
+                        .thenBy { it.label.lowercase() }
+                )
+
+            for (app in currentFiltered.take(150)) {
+                val cb = CheckBox(this).apply {
+                    text = "${app.label}\n${app.packageName}"
+                    textSize = 12.5f
+                    setTextColor(TEXT_PRIMARY)
+                    isChecked = draftSelected.contains(app.packageName)
+                    setOnCheckedChangeListener { _, checked ->
+                        if (checked) draftSelected.add(app.packageName) else draftSelected.remove(app.packageName)
+                        clearBtn.text = "Clear (${draftSelected.size})"
+                    }
+                }
+                appListContainer.addView(cb)
+            }
+        }
+
+        radioGroup.setOnCheckedChangeListener { group, checkedId ->
+            val rb = group.findViewById<RadioButton>(checkedId)
+            draftMode = (rb?.tag as? PerAppMode) ?: PerAppMode.ALL
+            updateDesc()
+            filterSection.visibility = if (draftMode == PerAppMode.ALL) View.GONE else View.VISIBLE
+            if (draftMode != PerAppMode.ALL) renderApps()
+        }
+
+        searchBox.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                query = s?.toString().orEmpty()
+                renderApps()
+            }
+        })
+
+        sysCheck.setOnCheckedChangeListener { _, checked ->
+            showSystem = checked
+            renderApps()
+        }
+
+        selectShownBtn.setOnClickListener {
+            draftSelected.addAll(currentFiltered.map { it.packageName })
+            renderApps()
+        }
+
+        clearBtn.setOnClickListener {
+            draftSelected.clear()
+            renderApps()
+        }
+
+        renderApps()
+
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Per-App Proxy Routing")
+            .setView(root)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                perAppMode = draftMode
+                selectedPackages = draftSelected.toSet()
+                PerAppPrefs.saveSettings(this, perAppMode, selectedPackages)
+                perAppBtn.text = "Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}"
                 if (isRunning && shareInput.isNotBlank()) {
                     connectWithValidation()
-                    banner = BannerMessage("Per-app routing updated and tunnel restarted.")
+                    setBanner("Per-app routing updated and tunnel restarted.")
                 } else {
-                    banner = BannerMessage(
-                        "Per-app routing saved (${PerAppPrefs.summaryText(newMode, newSelected.size)})."
-                    )
+                    setBanner("Per-app routing saved (${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}).")
                 }
             }
-        )
-    }
+            .create()
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .systemBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        item {
-            Text("sing-box Lite", style = MaterialTheme.typography.headlineSmall)
-        }
+        dialog.show()
 
-        item {
-            OutlinedTextField(
-                value = shareInput,
-                onValueChange = {
-                    shareInput = it
-                    if (banner.isError) banner = BannerMessage("")
-                },
-                label = { Text("Share link(s) or Base64 subscription") },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(112.dp)
-            )
-        }
-
-        if (banner.text.isNotEmpty()) {
-            item {
-                Text(
-                    text = banner.text,
-                    color = if (banner.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
-        }
-
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Enforce Strict TLS Cert Verification",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Switch(
-                    checked = strictTlsVerify,
-                    onCheckedChange = { checked ->
-                        strictTlsVerify = checked
-                        SecureStorage.setStrictTlsVerify(context, checked)
-                        banner = BannerMessage(
-                            if (checked) "Strict TLS verification enabled (blocks self-signed MITM)."
-                            else "Strict TLS verification relaxed (honors link insecure=1)."
-                        )
-                    }
-                )
-            }
-        }
-
-        item {
-            Button(
-                onClick = {
-                    if (isRunning) {
-                        context.startService(BoxVpnService.stopIntent(context))
-                    } else {
-                        connectWithValidation()
-                    }
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(if (isRunning) "Disconnect" else "Connect")
-            }
-        }
-
-        item {
-            ActionButtonRow(
-                leftLabel = "Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}",
-                onLeftClick = { showPerAppDialog = true },
-                rightLabel = "Status Bar Tile",
-                onRightClick = {
-                    requestQuickSettingsTile(context) { msg -> banner = BannerMessage(msg) }
-                }
-            )
-        }
-
-        item {
-            ActionButtonRow(
-                leftLabel = "Kill-Switch Settings",
-                onLeftClick = {
-                    runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
-                        .onFailure {
-                            banner = BannerMessage(
-                                "Open Android Settings > Network & Internet > VPN to enable Always-on & Block without VPN."
-                            )
-                        }
-                },
-                rightLabel = "Wipe Secrets",
-                onRightClick = {
-                    SecureStorage.wipeLinks(context)
-                    shareInput = ""
-                    selectedNodeTag = null
-                    latencyMap = emptyMap()
-                    VpnStateBridge.clearLogs(context)
-                    logs = emptyList()
-                    banner = BannerMessage("Encrypted credentials and logs wiped from device.")
-                }
-            )
-        }
-
-        if (parsedNodes.isNotEmpty()) {
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Nodes (${parsedNodes.size})",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    TextButton(onClick = ::pingAllNodes, enabled = !isPingingAll) {
-                        Text(if (isPingingAll) "Pinging..." else "Ping All")
-                    }
-                }
-            }
-
-            if (parsedNodes.size > 1) {
-                item(key = "node_auto") {
-                    AutoNodeCard(
-                        isSelected = selectedNodeTag == null,
-                        onSelect = { selectNode(null) }
-                    )
-                }
-            }
-
-            items(parsedNodes, key = { it.tag }) { node ->
-                val isSelected = parsedNodes.size == 1 || selectedNodeTag == node.tag
-                NodeCardItem(
-                    node = node,
-                    isSelected = isSelected,
-                    pingMs = latencyMap[node.tag],
-                    onSelect = { if (parsedNodes.size > 1) selectNode(node.tag) },
-                    onPing = {
-                        scope.launch {
-                            latencyMap = latencyMap + (node.tag to measureTcpPingMs(node.server, node.port))
-                        }
-                    }
-                )
-            }
-        }
-
-        item {
-            Text(
-                text = "Core Logs (Redacted)",
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(top = 6.dp)
-            )
-        }
-
-        items(logs) { line ->
-            Text(
-                text = line,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(vertical = 1.dp)
-            )
-        }
-    }
-}
-
-private fun requestQuickSettingsTile(context: Context, onStatus: (String) -> Unit) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        context.getSystemService(StatusBarManager::class.java)?.requestAddTileService(
-            ComponentName(context, BoxTileService::class.java),
-            "sing-box VPN",
-            Icon.createWithResource(context, R.drawable.ic_vpn_tile),
-            context.mainExecutor
-        ) { resultCode ->
-            onStatus(
-                when (resultCode) {
-                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
-                        "Added 'sing-box VPN' to Quick Settings."
-                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
-                        "'sing-box VPN' is already in Quick Settings."
-                    else ->
-                        "Pull down status bar, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings."
-                }
-            )
-        }
-    } else {
-        onStatus("Pull down status bar twice, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings.")
-    }
-}
-
-@Composable
-private fun ActionButtonRow(
-    leftLabel: String,
-    onLeftClick: () -> Unit,
-    rightLabel: String,
-    onRightClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        OutlinedButton(onClick = onLeftClick, modifier = Modifier.weight(1f)) {
-            Text(text = leftLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        OutlinedButton(onClick = onRightClick, modifier = Modifier.weight(1f)) {
-            Text(text = rightLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
-}
-
-@Composable
-private fun SelectableNodeSurface(
-    isSelected: Boolean,
-    onSelect: () -> Unit,
-    content: @Composable RowScope.() -> Unit
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onSelect),
-        shape = MaterialTheme.shapes.medium,
-        tonalElevation = if (isSelected) 4.dp else 1.dp,
-        border = BorderStroke(
-            width = if (isSelected) 1.5.dp else 1.dp,
-            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-        )
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            content = content
-        )
-    }
-}
-
-@Composable
-private fun AutoNodeCard(isSelected: Boolean, onSelect: () -> Unit) {
-    SelectableNodeSurface(isSelected = isSelected, onSelect = onSelect) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = "Auto (Lowest Latency)",
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = "urltest probes every 3m and picks fastest node",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        if (isSelected) {
-            Text(
-                text = "ACTIVE",
-                color = MaterialTheme.colorScheme.primary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
-    }
-}
-
-@Composable
-private fun NodeCardItem(
-    node: NodeSummary,
-    isSelected: Boolean,
-    pingMs: Int?,
-    onSelect: () -> Unit,
-    onPing: () -> Unit
-) {
-    val pingText = when {
-        pingMs == null -> "Ping"
-        pingMs < 0 -> "Timeout"
-        else -> "${pingMs} ms"
-    }
-    val pingColor = when {
-        pingMs == null -> MaterialTheme.colorScheme.primary
-        pingMs < 0 -> MaterialTheme.colorScheme.error
-        pingMs < 150 -> Color(0xFF4CAF50)
-        pingMs < 350 -> Color(0xFFFFB300)
-        else -> MaterialTheme.colorScheme.error
-    }
-
-    SelectableNodeSurface(isSelected = isSelected, onSelect = onSelect) {
-        Surface(
-            shape = MaterialTheme.shapes.small,
-            color = MaterialTheme.colorScheme.secondaryContainer
-        ) {
-            Text(
-                text = node.protocol,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-            )
-        }
-
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = node.displayName,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = "${node.server}:${node.port}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-
-        TextButton(
-            onClick = onPing,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-        ) {
-            Text(
-                text = pingText,
-                color = pingColor,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-        }
-    }
-}
-
-@Composable
-fun PerAppRoutingDialog(
-    initialMode: PerAppMode,
-    initialSelected: Set<String>,
-    onDismiss: () -> Unit,
-    onSave: (PerAppMode, Set<String>) -> Unit
-) {
-    val context = LocalContext.current
-    var mode by remember { mutableStateOf(initialMode) }
-    var selected by remember { mutableStateOf(initialSelected) }
-    var searchQuery by remember { mutableStateOf("") }
-    var showSystemApps by remember { mutableStateOf(false) }
-    var installedApps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
-
-    LaunchedEffect(Unit) {
-        installedApps = withContext(Dispatchers.IO) { PerAppPrefs.loadInstalledApps(context) }
-        isLoading = false
-    }
-
-    val filteredApps = remember(installedApps, searchQuery, showSystemApps, selected) {
-        val q = searchQuery.trim().lowercase()
-        installedApps
-            .filter { app ->
-                (showSystemApps || !app.isSystemApp || selected.contains(app.packageName)) &&
-                    (q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q))
-            }
-            .sortedWith(
-                compareByDescending<InstalledAppInfo> { selected.contains(it.packageName) }
-                    .thenBy { it.label.lowercase() }
-            )
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth(0.94f)
-                .fillMaxHeight(0.86f),
-            shape = MaterialTheme.shapes.large,
-            tonalElevation = 6.dp
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp)
-            ) {
-                Text("Per-App Proxy Routing", style = MaterialTheme.typography.titleLarge)
-                Spacer(Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    PerAppMode.entries.forEach { option ->
-                        FilterChip(
-                            selected = mode == option,
-                            onClick = { mode = option },
-                            label = { Text(option.label, fontSize = 12.sp, maxLines = 1) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                Text(
-                    text = when (mode) {
-                        PerAppMode.ALL -> "All device traffic routes through sing-box."
-                        PerAppMode.INCLUDE -> "Only checked apps use sing-box; all other apps connect directly."
-                        PerAppMode.EXCLUDE -> "Checked apps bypass sing-box directly; all other apps use sing-box."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                if (mode != PerAppMode.ALL) {
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        label = { Text("Search app name or package") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = showSystemApps, onCheckedChange = { showSystemApps = it })
-                            Text("System apps", style = MaterialTheme.typography.bodySmall)
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = { selected = selected + filteredApps.map { it.packageName } }) {
-                                Text("Select Shown")
-                            }
-                            TextButton(onClick = { selected = emptySet() }) {
-                                Text("Clear (${selected.size})")
-                            }
-                        }
-                    }
-
-                    if (isLoading) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator()
-                        }
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                        ) {
-                            items(filteredApps, key = { it.packageName }) { app ->
-                                val checked = selected.contains(app.packageName)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            selected = if (checked) selected - app.packageName else selected + app.packageName
-                                        }
-                                        .padding(vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Checkbox(
-                                        checked = checked,
-                                        onCheckedChange = { isChecked ->
-                                            selected = if (isChecked) selected + app.packageName else selected - app.packageName
-                                        }
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = app.label,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = app.packageName,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    Spacer(Modifier.weight(1f))
-                }
-
-                Spacer(Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    TextButton(onClick = onDismiss) { Text("Cancel") }
-                    Spacer(Modifier.width(8.dp))
-                    Button(onClick = { onSave(mode, selected) }) { Text("Save") }
-                }
+        uiScope.launch {
+            allApps = withContext(Dispatchers.IO) { PerAppPrefs.loadInstalledApps(this@MainActivity) }
+            if (dialog.isShowing && draftMode != PerAppMode.ALL) {
+                renderApps()
             }
         }
     }

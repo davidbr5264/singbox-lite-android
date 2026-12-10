@@ -2,7 +2,8 @@ package com.example.singboxlite.config
 
 import android.net.Uri
 import android.util.Base64
-import kotlinx.serialization.json.*
+import org.json.JSONArray
+import org.json.JSONObject
 import java.net.URLDecoder
 
 data class NodeSummary(
@@ -15,7 +16,7 @@ data class NodeSummary(
 
 private data class ParsedNode(
     val summary: NodeSummary,
-    val outbound: JsonObject,
+    val outbound: JSONObject,
     val domainHost: String?
 )
 
@@ -39,230 +40,194 @@ object ConfigGenerator {
         }
 
         val proxyDomains = parsedNodes.mapNotNullTo(linkedSetOf()) { it.domainHost }
-        val rootConfig = buildJsonObject {
-            putJsonObject("log") {
-                put("level", "info")
-                logOutputPath?.let { put("output", it) }
+        val rootConfig = JSONObject().apply {
+            put("log", JSONObject().apply {
+                put("level", "warn")
+                if (logOutputPath != null) put("output", logOutputPath)
                 put("timestamp", true)
-            }
+            })
 
             put("dns", buildDnsSection(proxyDomains))
 
-            putJsonArray("inbounds") {
-                add(
-                    buildJsonObject {
-                        put("type", "tun")
-                        put("tag", "tun")
-                        putJsonArray("address") {
-                            add("172.18.0.1/30")
-                            add("fdfe:dcba:9876::1/126")
-                        }
-                        put("mtu", 1400)
-                        put("auto_route", true)
-                        put("udp_timeout", "1m")
-                    }
-                )
-            }
+            put("inbounds", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("type", "tun")
+                    put("tag", "tun")
+                    put("address", JSONArray().apply {
+                        put("172.18.0.1/30")
+                        put("fdfe:dcba:9876::1/126")
+                    })
+                    put("mtu", 1400)
+                    put("auto_route", true)
+                    put("udp_timeout", "1m")
+                })
+            })
 
-            putJsonArray("outbounds") {
+            put("outbounds", JSONArray().apply {
                 if (parsedNodes.size == 1) {
-                    add(
-                        JsonObject(
-                            parsedNodes[0].outbound.toMutableMap().apply {
-                                put("tag", JsonPrimitive("proxy"))
-                            }
-                        )
-                    )
+                    put(JSONObject(parsedNodes[0].outbound.toString()).apply {
+                        put("tag", "proxy")
+                    })
                 } else {
                     val nodeTags = parsedNodes.map { it.summary.tag }
                     val effectiveDefault = selectedNodeTag?.takeIf { it in nodeTags } ?: "auto"
-                    add(
-                        buildJsonObject {
-                            put("type", "selector")
-                            put("tag", "proxy")
-                            putJsonArray("outbounds") {
-                                add("auto")
-                                nodeTags.forEach { add(it) }
-                            }
-                            put("default", effectiveDefault)
-                            put("interrupt_exist_connections", true)
-                        }
-                    )
-                    add(
-                        buildJsonObject {
-                            put("type", "urltest")
-                            put("tag", "auto")
-                            putJsonArray("outbounds") { nodeTags.forEach { add(it) } }
-                            put("url", "https://1.1.1.1/generate_204")
-                            put("interval", "3m")
-                            put("tolerance", 50)
-                            put("interrupt_exist_connections", false)
-                        }
-                    )
-                    parsedNodes.forEach { add(it.outbound) }
+                    put(JSONObject().apply {
+                        put("type", "selector")
+                        put("tag", "proxy")
+                        put("outbounds", JSONArray().apply {
+                            put("auto")
+                            nodeTags.forEach { put(it) }
+                        })
+                        put("default", effectiveDefault)
+                        put("interrupt_exist_connections", true)
+                    })
+                    put(JSONObject().apply {
+                        put("type", "urltest")
+                        put("tag", "auto")
+                        put("outbounds", JSONArray().apply { nodeTags.forEach { put(it) } })
+                        put("url", "https://1.1.1.1/generate_204")
+                        put("interval", "3m")
+                        put("tolerance", 50)
+                        put("interrupt_exist_connections", false)
+                    })
+                    parsedNodes.forEach { put(it.outbound) }
                 }
 
-                add(
-                    buildJsonObject {
-                        put("type", "direct")
-                        put("tag", "direct")
-                    }
-                )
-            }
+                put(JSONObject().apply {
+                    put("type", "direct")
+                    put("tag", "direct")
+                })
+            })
 
             put("route", buildRouteSection())
 
             if (!cacheDbPath.isNullOrBlank()) {
-                putJsonObject("experimental") {
-                    putJsonObject("cache_file") {
+                put("experimental", JSONObject().apply {
+                    put("cache_file", JSONObject().apply {
                         put("enabled", true)
                         put("path", cacheDbPath)
                         put("store_dns", true)
-                    }
-                }
+                    })
+                })
             }
         }
 
         return rootConfig.toString()
     }
 
-    private fun buildDnsSection(proxyDomains: Set<String>): JsonObject = buildJsonObject {
+    private fun buildDnsSection(proxyDomains: Set<String>): JSONObject = JSONObject().apply {
         put("strategy", "ipv4_only")
         put("optimistic", true)
-        putJsonArray("servers") {
-            add(
-                buildJsonObject {
-                    put("tag", "remote_dns")
-                    put("type", "https")
-                    put("server", "1.1.1.1")
-                    put("server_port", 443)
-                    put("path", "/dns-query")
-                    put("detour", "proxy")
-                    putJsonObject("tls") {
-                        put("enabled", true)
-                        put("server_name", "cloudflare-dns.com")
-                    }
-                }
-            )
-            add(
-                buildJsonObject {
-                    put("tag", "local_dns")
-                    put("type", "local")
-                    put("prefer_go", true)
-                }
-            )
-        }
+        put("servers", JSONArray().apply {
+            put(JSONObject().apply {
+                put("tag", "remote_dns")
+                put("type", "https")
+                put("server", "1.1.1.1")
+                put("server_port", 443)
+                put("path", "/dns-query")
+                put("detour", "proxy")
+                put("tls", JSONObject().apply {
+                    put("enabled", true)
+                    put("server_name", "cloudflare-dns.com")
+                })
+            })
+            put(JSONObject().apply {
+                put("tag", "local_dns")
+                put("type", "local")
+                put("prefer_go", true)
+            })
+        })
 
-        putJsonArray("rules") {
-            add(
-                buildJsonObject {
-                    put("action", "predefined")
-                    put("rcode", "NOERROR")
-                    putJsonArray("query_type") {
-                        add("SVCB")
-                        add("HTTPS")
-                        add("AAAA")
-                    }
+        put("rules", JSONArray().apply {
+            put(JSONObject().apply {
+                put("action", "predefined")
+                put("rcode", "NOERROR")
+                put("query_type", JSONArray().apply {
+                    put("SVCB")
+                    put("HTTPS")
+                    put("AAAA")
+                })
+            })
+            put(JSONObject().apply {
+                put("server", "local_dns")
+                put("domain_suffix", JSONArray().apply {
+                    put(".lan")
+                    put(".local")
+                })
+                if (proxyDomains.isNotEmpty()) {
+                    put("domain", JSONArray().apply {
+                        proxyDomains.forEach { put(it) }
+                    })
                 }
-            )
-            add(
-                buildJsonObject {
-                    put("server", "local_dns")
-                    putJsonArray("domain_suffix") {
-                        add(".lan")
-                        add(".local")
-                    }
-                    if (proxyDomains.isNotEmpty()) {
-                        putJsonArray("domain") {
-                            proxyDomains.forEach { add(it) }
-                        }
-                    }
-                }
-            )
-        }
+            })
+        })
 
         put("final", "remote_dns")
     }
 
-    private fun buildRouteSection(): JsonObject = buildJsonObject {
-        putJsonObject("default_domain_resolver") {
+    private fun buildRouteSection(): JSONObject = JSONObject().apply {
+        put("default_domain_resolver", JSONObject().apply {
             put("server", "local_dns")
-        }
+        })
         put("auto_detect_interface", true)
 
-        putJsonArray("rules") {
-            // 1. Drop packets targeting TUN interface own addresses to prevent routing loops
-            add(
-                buildJsonObject {
-                    putJsonArray("ip_cidr") {
-                        add("172.18.0.1/32")
-                    }
-                    put("action", "reject")
-                    put("method", "drop")
-                }
-            )
+        put("rules", JSONArray().apply {
+            // 1. Drop packets targeting TUN interface own IPv4 address to prevent routing loops
+            put(JSONObject().apply {
+                put("ip_cidr", JSONArray().apply { put("172.18.0.1/32") })
+                put("action", "reject")
+                put("method", "drop")
+            })
             // 2. Reject IPv6 traffic early (prevents IPv6 leaks & IPv6 multicast noise)
-            add(
-                buildJsonObject {
-                    put("ip_version", 6)
-                    put("action", "reject")
-                }
-            )
-            // 3. Reject UDP discovery/mDNS, QUIC (UDP/443 -> forces HTTP/2 TCP), and IPv4 multicast
-            add(
-                buildJsonObject {
-                    put("type", "logical")
-                    put("mode", "or")
-                    putJsonArray("rules") {
-                        add(
-                            buildJsonObject {
-                                putJsonArray("network") { add("udp") }
-                                putJsonArray("port") {
-                                    add(443); add(5353)
-                                }
-                            }
-                        )
-                        add(
-                            buildJsonObject {
-                                putJsonArray("ip_cidr") { add("224.0.0.0/3") }
-                            }
-                        )
-                    }
-                    put("action", "reject")
-                }
-            )
+            put(JSONObject().apply {
+                put("ip_version", 6)
+                put("action", "reject")
+            })
+            // 3. Reject UDP QUIC (443 -> forces HTTP/2 TCP), mDNS (5353), and IPv4 multicast
+            put(JSONObject().apply {
+                put("type", "logical")
+                put("mode", "or")
+                put("rules", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("network", JSONArray().apply { put("udp") })
+                        put("port", JSONArray().apply {
+                            put(443)
+                            put(5353)
+                        })
+                    })
+                    put(JSONObject().apply {
+                        put("ip_cidr", JSONArray().apply { put("224.0.0.0/3") })
+                    })
+                })
+                put("action", "reject")
+            })
             // 4. Sniff protocols & hijack plain DNS to sing-box DNS engine
-            add(buildJsonObject { put("action", "sniff") })
-            add(
-                buildJsonObject {
-                    put("type", "logical")
-                    put("mode", "or")
-                    putJsonArray("rules") {
-                        add(buildJsonObject { putJsonArray("port") { add(53) } })
-                        add(buildJsonObject { putJsonArray("protocol") { add("dns") } })
-                    }
-                    put("action", "hijack-dns")
-                }
-            )
+            put(JSONObject().apply { put("action", "sniff") })
+            put(JSONObject().apply {
+                put("type", "logical")
+                put("mode", "or")
+                put("rules", JSONArray().apply {
+                    put(JSONObject().apply { put("port", JSONArray().apply { put(53) }) })
+                    put(JSONObject().apply { put("protocol", JSONArray().apply { put("dns") }) })
+                })
+                put("action", "hijack-dns")
+            })
             // 5. Reject external DNS-over-TLS (port 853) to prevent unproxied DNS leaks
-            add(
-                buildJsonObject {
-                    putJsonArray("port") { add(853) }
-                    put("action", "reject")
-                }
-            )
-            add(
-                buildJsonObject {
-                    put("ip_is_private", true)
-                    put("outbound", "direct")
-                }
-            )
-        }
+            put(JSONObject().apply {
+                put("port", JSONArray().apply { put(853) })
+                put("action", "reject")
+            })
+            // 6. Direct route for private LAN CIDRs
+            put(JSONObject().apply {
+                put("ip_is_private", true)
+                put("outbound", "direct")
+            })
+        })
 
         put("final", "proxy")
     }
 
-    private fun JsonObjectBuilder.applyDialOptions(isDomain: Boolean, isTcpBased: Boolean) {
+    private fun JSONObject.applyDialOptions(isDomain: Boolean, isTcpBased: Boolean) {
         put("connect_timeout", "5s")
         if (isDomain) put("domain_resolver", "local_dns")
         if (isTcpBased) {
@@ -353,13 +318,13 @@ object ConfigGenerator {
         uuid: String,
         isDomain: Boolean,
         strictTlsVerify: Boolean
-    ): JsonObject {
+    ): JSONObject {
         val security = getParam(uri, "security")?.lowercase() ?: "none"
         val flow = getParam(uri, "flow").orEmpty()
         val type = getParam(uri, "type") ?: "tcp"
         val hasTls = security == "tls" || security == "reality"
 
-        return buildJsonObject {
+        return JSONObject().apply {
             put("type", "vless")
             put("tag", tag)
             put("server", host)
@@ -385,10 +350,10 @@ object ConfigGenerator {
         password: String,
         isDomain: Boolean,
         strictTlsVerify: Boolean
-    ): JsonObject {
+    ): JSONObject {
         val obfs = getParam(uri, "obfs")?.takeIf { it.isNotBlank() && !it.equals("none", ignoreCase = true) }
 
-        return buildJsonObject {
+        return JSONObject().apply {
             put("type", "hysteria2")
             put("tag", tag)
             put("server", host)
@@ -396,10 +361,10 @@ object ConfigGenerator {
             put("password", password)
             applyDialOptions(isDomain = isDomain, isTcpBased = false)
             if (obfs != null) {
-                putJsonObject("obfs") {
+                put("obfs", JSONObject().apply {
                     put("type", obfs)
                     put("password", getParam(uri, "obfs-password").orEmpty())
-                }
+                })
             }
             put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
         }
@@ -413,11 +378,11 @@ object ConfigGenerator {
         userInfo: String,
         isDomain: Boolean,
         strictTlsVerify: Boolean
-    ): JsonObject {
+    ): JSONObject {
         val parts = userInfo.split(":", limit = 2)
         val password = parts.getOrElse(1) { "" }
 
-        return buildJsonObject {
+        return JSONObject().apply {
             put("type", "tuic")
             put("tag", tag)
             put("server", host)
@@ -440,10 +405,10 @@ object ConfigGenerator {
         password: String,
         isDomain: Boolean,
         strictTlsVerify: Boolean
-    ): JsonObject {
+    ): JSONObject {
         val security = getParam(uri, "security")?.lowercase() ?: "tls"
         val type = getParam(uri, "type") ?: "tcp"
-        return buildJsonObject {
+        return JSONObject().apply {
             put("type", "trojan")
             put("tag", tag)
             put("server", host)
@@ -465,7 +430,7 @@ object ConfigGenerator {
         password: String,
         isDomain: Boolean,
         strictTlsVerify: Boolean
-    ): JsonObject = buildJsonObject {
+    ): JSONObject = JSONObject().apply {
         put("type", "anytls")
         put("tag", tag)
         put("server", host)
@@ -481,7 +446,7 @@ object ConfigGenerator {
         port: Int,
         userInfo: String,
         isDomain: Boolean
-    ): JsonObject {
+    ): JSONObject {
         val decoded = if (userInfo.contains(":")) {
             userInfo
         } else {
@@ -490,7 +455,7 @@ object ConfigGenerator {
             }.getOrDefault(userInfo)
         }
         val parts = decoded.split(":", limit = 2)
-        return buildJsonObject {
+        return JSONObject().apply {
             put("type", "shadowsocks")
             put("tag", tag)
             put("server", host)
@@ -506,65 +471,66 @@ object ConfigGenerator {
         defaultServerName: String,
         isReality: Boolean,
         strictTlsVerify: Boolean
-    ): JsonObject {
+    ): JSONObject {
         val sni = getParam(uri, "sni")?.takeIf { it.isNotBlank() } ?: defaultServerName
         val fp = getParam(uri, "fp")?.takeIf { it.isNotBlank() } ?: "chrome"
         val alpnRaw = getParam(uri, "alpn")
         val linkRequestsInsecure = getParam(uri, "insecure") == "1" || getParam(uri, "allowInsecure") == "1"
         val insecure = !isReality && !strictTlsVerify && linkRequestsInsecure
 
-        return buildJsonObject {
+        return JSONObject().apply {
             put("enabled", true)
             put("server_name", sni)
             put("insecure", insecure)
 
             if (!alpnRaw.isNullOrBlank()) {
-                putJsonArray("alpn") {
-                    alpnRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+                val alpnList = alpnRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                if (alpnList.isNotEmpty()) {
+                    put("alpn", JSONArray().apply { alpnList.forEach { put(it) } })
                 }
             }
 
-            putJsonObject("utls") {
+            put("utls", JSONObject().apply {
                 put("enabled", true)
                 put("fingerprint", fp)
-            }
+            })
 
             if (isReality) {
-                putJsonObject("reality") {
+                put("reality", JSONObject().apply {
                     put("enabled", true)
                     put("public_key", getParam(uri, "pbk").orEmpty())
                     put("short_id", getParam(uri, "sid").orEmpty())
-                }
+                })
             }
         }
     }
 
-    private fun buildTransportBlock(uri: Uri, type: String): JsonObject? = when (type.lowercase()) {
-        "ws" -> buildJsonObject {
+    private fun buildTransportBlock(uri: Uri, type: String): JSONObject? = when (type.lowercase()) {
+        "ws" -> JSONObject().apply {
             put("type", "ws")
             put("path", getParam(uri, "path") ?: "/")
             getParam(uri, "host")?.takeIf { it.isNotBlank() }?.let { hostHeader ->
-                putJsonObject("headers") { put("Host", hostHeader) }
+                put("headers", JSONObject().apply { put("Host", hostHeader) })
             }
             getParam(uri, "ed")?.toIntOrNull()?.takeIf { it > 0 }?.let { ed ->
                 put("max_early_data", ed)
                 put("early_data_header_name", getParam(uri, "eh") ?: "Sec-WebSocket-Protocol")
             }
         }
-        "grpc" -> buildJsonObject {
+        "grpc" -> JSONObject().apply {
             put("type", "grpc")
             put("service_name", getParam(uri, "serviceName") ?: "")
         }
-        "http", "h2" -> buildJsonObject {
+        "http", "h2" -> JSONObject().apply {
             put("type", "http")
             put("path", getParam(uri, "path") ?: "/")
             getParam(uri, "host")?.takeIf { it.isNotBlank() }?.let { hostHeader ->
-                putJsonArray("host") {
-                    hostHeader.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
-                }
+                put("host", JSONArray().apply {
+                    hostHeader.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { put(it) }
+                })
             }
         }
-        "httpupgrade" -> buildJsonObject {
+        "httpupgrade" -> JSONObject().apply {
             put("type", "httpupgrade")
             put("path", getParam(uri, "path") ?: "/")
             getParam(uri, "host")?.takeIf { it.isNotBlank() }?.let { put("host", it) }
