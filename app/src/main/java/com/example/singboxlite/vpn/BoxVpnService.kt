@@ -97,10 +97,11 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         )
     }
 
-    private fun buildConfigForIntent(intent: Intent, logFile: File): Pair<String, String?> {
+    private fun buildConfigForIntent(intent: Intent?, logFile: File): Pair<String, String?> {
         val rawLinks = SecureStorage.loadLinks(this)
-        val strictTls = intent.getBooleanExtra(EXTRA_STRICT_TLS, SecureStorage.isStrictTlsVerify(this))
-        val selectedNode = intent.getStringExtra(EXTRA_SELECTED_NODE)
+        val defaultStrictTls = SecureStorage.isStrictTlsVerify(this)
+        val strictTls = intent?.getBooleanExtra(EXTRA_STRICT_TLS, defaultStrictTls) ?: defaultStrictTls
+        val selectedNode = intent?.getStringExtra(EXTRA_SELECTED_NODE)
             ?: SecureStorage.getSelectedNodeTag(this)
         val json = ConfigGenerator.buildConfigFromInput(
             rawInput = rawLinks,
@@ -114,10 +115,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> {
+            ACTION_START, SERVICE_INTERFACE, null -> {
                 val logFile = VpnStateBridge.logFile(this)
-                pendingPerAppMode = intent.getStringExtra(EXTRA_PER_APP_MODE)?.let(PerAppMode::fromName)
-                pendingPerAppPackages = intent.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
+                pendingPerAppMode = intent?.getStringExtra(EXTRA_PER_APP_MODE)?.let(PerAppMode::fromName)
+                pendingPerAppPackages = intent?.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
 
                 val (configJson, selectedNode) = runCatching { buildConfigForIntent(intent, logFile) }
                     .getOrElse {
@@ -551,6 +552,11 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun updateNotification(status: String) {
         if (status == lastNotificationStatus) return
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(status))
+    }
+
+    override fun onRevoke() {
+        stopCore()
+        super.onRevoke()
     }
 
     override fun onDestroy() {
