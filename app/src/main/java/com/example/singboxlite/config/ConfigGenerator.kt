@@ -157,6 +157,12 @@ object ConfigGenerator {
                     )
                     add(
                         buildJsonObject {
+                            putJsonArray("port") { add(853) }
+                            put("outbound", "direct")
+                        }
+                    )
+                    add(
+                        buildJsonObject {
                             putJsonArray("network") { add("udp") }
                             putJsonArray("port") { add(443) }
                             put("action", "reject")
@@ -195,7 +201,6 @@ object ConfigGenerator {
 
     private fun buildDnsSection(proxyDomains: Set<String>): JsonObject = buildJsonObject {
         put("strategy", "ipv4_only")
-        put("client_subnet", "0.0.0.0/0")
         putJsonArray("servers") {
             add(
                 buildJsonObject {
@@ -208,11 +213,6 @@ object ConfigGenerator {
                     putJsonObject("tls") {
                         put("enabled", true)
                         put("server_name", "cloudflare-dns.com")
-                        put("min_version", "1.3")
-                        putJsonObject("utls") {
-                            put("enabled", true)
-                            put("fingerprint", "chrome")
-                        }
                     }
                 }
             )
@@ -220,6 +220,7 @@ object ConfigGenerator {
                 buildJsonObject {
                     put("tag", "local_dns")
                     put("type", "local")
+                    put("prefer_go", true)
                 }
             )
         }
