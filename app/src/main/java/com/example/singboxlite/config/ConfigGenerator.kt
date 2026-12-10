@@ -28,23 +28,6 @@ object ConfigGenerator {
 
     private val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
 
-    private val predefinedHosts: Map<String, List<String>> = mapOf(
-        "dns.google" to listOf("8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844"),
-        "dns.alidns.com" to listOf("223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1"),
-        "one.one.one.one" to listOf("1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"),
-        "1dot1dot1dot1.cloudflare-dns.com" to listOf("1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"),
-        "cloudflare-dns.com" to listOf("104.16.249.249", "104.16.248.249", "2606:4700::6810:f8f9", "2606:4700::6810:f9f9"),
-        "dns.cloudflare.com" to listOf("162.159.61.8", "172.64.41.8", "2a06:98c1:52::8", "2803:f800:53::8"),
-        "dot.pub" to listOf("1.12.12.12", "120.53.53.53"),
-        "doh.pub" to listOf("1.12.12.12", "120.53.53.53"),
-        "dns.quad9.net" to listOf("9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"),
-        "dns.yandex.net" to listOf("77.88.8.8", "77.88.8.1", "2a02:6b8::feed:0ff", "2a02:6b8:0:1::feed:0ff"),
-        "dns.sb" to listOf("45.11.45.11", "185.222.222.222", "2a09::", "2a11::"),
-        "dns.umbrella.com" to listOf("208.67.220.220", "208.67.222.222", "2620:119:35::35", "2620:119:53::53"),
-        "dns.sse.cisco.com" to listOf("208.67.220.220", "208.67.222.222", "2620:119:35::35", "2620:119:53::53"),
-        "engage.cloudflareclient.com" to listOf("162.159.192.1", "2606:4700:d0::a29f:c001")
-    )
-
     fun extractNodeSummaries(rawInput: String): List<NodeSummary> =
         parseAllNodes(rawInput, strictTlsVerify = true).map { it.summary }
 
@@ -85,19 +68,7 @@ object ConfigGenerator {
                         put("interrupt_exist_connections", true)
                     }
                 )
-                add(
-                    buildJsonObject {
-                        put("type", "urltest")
-                        put("tag", "auto")
-                        putJsonArray("outbounds") {
-                            nodeTags.forEach { add(it) }
-                        }
-                        put("url", "https://www.gstatic.com/generate_204")
-                        put("interval", "3m")
-                        put("tolerance", 50)
-                        put("interrupt_exist_connections", false)
-                    }
-                )
+                add(buildAutoUrlTestOutbound(nodeTags))
                 parsedNodes.forEach { add(it.outbound) }
             }
 
@@ -105,7 +76,7 @@ object ConfigGenerator {
                 buildJsonObject {
                     put("type", "direct")
                     put("tag", "direct")
-                    put("network_strategy", "fallback")
+                    applyMobileDialOptions(isDomain = false, isTcpBased = false)
                 }
             )
         }
@@ -117,52 +88,7 @@ object ConfigGenerator {
                 put("timestamp", true)
             }
 
-            putJsonObject("dns") {
-                put("strategy", "ipv4_only")
-                put("client_subnet", "0.0.0.0/0")
-                putJsonArray("servers") {
-                    add(
-                        buildJsonObject {
-                            put("type", "local")
-                            put("tag", "direct_dns")
-                        }
-                    )
-                    add(buildDohServer("remote_dns", "cloudflare-dns.com"))
-                    add(buildHostsDnsServer())
-                }
-
-                putJsonArray("rules") {
-                    add(
-                        buildJsonObject {
-                            put("action", "predefined")
-                            put("rcode", "NOERROR")
-                            putJsonArray("query_type") {
-                                add("SVCB")
-                                add("HTTPS")
-                            }
-                        }
-                    )
-                    add(
-                        buildJsonObject {
-                            put("action", "predefined")
-                            put("rcode", "NOERROR")
-                            putJsonArray("query_type") { add("AAAA") }
-                        }
-                    )
-                    if (proxyDomains.isNotEmpty()) {
-                        add(
-                            buildJsonObject {
-                                put("server", "direct_dns")
-                                putJsonArray("domain") {
-                                    proxyDomains.forEach { add(it) }
-                                }
-                            }
-                        )
-                    }
-                }
-
-                put("final", "remote_dns")
-            }
+            put("dns", buildDnsSection(proxyDomains))
 
             putJsonArray("inbounds") {
                 add(
@@ -184,7 +110,7 @@ object ConfigGenerator {
 
             putJsonObject("route") {
                 putJsonObject("default_domain_resolver") {
-                    put("server", "direct_dns")
+                    put("server", "local_dns")
                 }
                 put("auto_detect_interface", true)
 
@@ -267,41 +193,97 @@ object ConfigGenerator {
         return compactJson.encodeToString(JsonObject.serializer(), rootConfig)
     }
 
+    private fun buildDnsSection(proxyDomains: Set<String>): JsonObject = buildJsonObject {
+        put("strategy", "ipv4_only")
+        put("client_subnet", "0.0.0.0/0")
+        putJsonArray("servers") {
+            add(
+                buildJsonObject {
+                    put("tag", "remote_dns")
+                    put("type", "https")
+                    put("server", "1.1.1.1")
+                    put("server_port", 443)
+                    put("path", "/dns-query")
+                    put("detour", "proxy")
+                    putJsonObject("tls") {
+                        put("enabled", true)
+                        put("server_name", "cloudflare-dns.com")
+                        put("min_version", "1.3")
+                        putJsonObject("utls") {
+                            put("enabled", true)
+                            put("fingerprint", "chrome")
+                        }
+                    }
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("tag", "local_dns")
+                    put("type", "local")
+                }
+            )
+        }
+
+        putJsonArray("rules") {
+            add(
+                buildJsonObject {
+                    put("action", "predefined")
+                    put("rcode", "NOERROR")
+                    putJsonArray("query_type") {
+                        add("SVCB")
+                        add("HTTPS")
+                    }
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("action", "predefined")
+                    put("rcode", "NOERROR")
+                    putJsonArray("query_type") { add("AAAA") }
+                }
+            )
+            add(
+                buildJsonObject {
+                    put("server", "local_dns")
+                    putJsonArray("domain_suffix") {
+                        add(".lan")
+                        add(".local")
+                    }
+                }
+            )
+            if (proxyDomains.isNotEmpty()) {
+                add(
+                    buildJsonObject {
+                        put("server", "local_dns")
+                        putJsonArray("domain") {
+                            proxyDomains.forEach { add(it) }
+                        }
+                    }
+                )
+            }
+        }
+
+        put("final", "remote_dns")
+    }
+
+    private fun buildAutoUrlTestOutbound(nodeTags: List<String>): JsonObject = buildJsonObject {
+        put("type", "urltest")
+        put("tag", "auto")
+        putJsonArray("outbounds") {
+            nodeTags.forEach { add(it) }
+        }
+        put("url", "https://1.1.1.1/generate_204")
+        put("interval", "3m")
+        put("tolerance", 50)
+        put("interrupt_exist_connections", false)
+    }
+
     private fun JsonObjectBuilder.applyMobileDialOptions(isDomain: Boolean, isTcpBased: Boolean) {
-        if (isDomain) put("domain_resolver", "direct_dns")
         put("connect_timeout", "5s")
-        put("network_strategy", "fallback")
+        if (isDomain) put("domain_resolver", "local_dns")
         if (isTcpBased) {
             put("tcp_keep_alive", "45s")
             put("tcp_keep_alive_interval", "15s")
-        }
-    }
-
-    private fun buildDohServer(tag: String, host: String): JsonObject = buildJsonObject {
-        put("type", "https")
-        put("tag", tag)
-        put("server", host)
-        put("path", "/dns-query")
-        put("detour", "proxy")
-        put("domain_resolver", "hosts_dns")
-        putJsonObject("tls") {
-            put("enabled", true)
-            put("server_name", host)
-            put("min_version", "1.3")
-            putJsonObject("utls") {
-                put("enabled", true)
-                put("fingerprint", "chrome")
-            }
-        }
-    }
-
-    private fun buildHostsDnsServer(): JsonObject = buildJsonObject {
-        put("type", "hosts")
-        put("tag", "hosts_dns")
-        putJsonObject("predefined") {
-            predefinedHosts.forEach { (host, ips) ->
-                putJsonArray(host) { ips.forEach { add(it) } }
-            }
         }
     }
 

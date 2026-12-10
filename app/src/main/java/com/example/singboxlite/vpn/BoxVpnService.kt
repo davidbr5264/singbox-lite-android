@@ -99,8 +99,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var pendingPerAppMode: PerAppMode? = null
     private var pendingPerAppPackages: Set<String>? = null
     private var powerReceiver: BroadcastReceiver? = null
-    @Volatile
-    private var isCorePaused: Boolean = false
 
     private fun cacheDbPath(): String = File(filesDir, "cache.db").absolutePath
 
@@ -172,16 +170,22 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    private fun configureGoRuntime() {
+        try {
+            Os.setenv("GOGC", "40", true)
+            Os.setenv("GOMEMLIMIT", "48MiB", true)
+        } catch (e: Throwable) {
+            appendLog("WARN: Failed to set Go runtime env: ${e.message}")
+        }
+    }
+
     private fun startCore(configJson: String, logFile: File, selectedNode: String?) {
         try {
             runCatching {
                 if (logFile.exists()) logFile.delete()
                 logFile.createNewFile()
             }
-            runCatching {
-                Os.setenv("GOGC", "20", true)
-                Os.setenv("GOMEMLIMIT", "24MiB", true)
-            }
+            configureGoRuntime()
             Libbox.setup(
                 SetupOptions().apply {
                     basePath = filesDir.absolutePath
@@ -195,11 +199,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             server.start()
             server.startOrReloadService(configJson, OverrideOptions())
             commandServer = server
-            isCorePaused = false
             registerPowerStateReceiver()
             setRunningState(true)
             val activeLabel = selectedNode ?: "Auto"
-            appendLog("INFO: Tunnel active ($activeLabel | 24MiB cap | TUN 1400 MTU).")
+            appendLog("INFO: Tunnel active ($activeLabel | 48MiB cap | TUN 1400 MTU).")
             updateNotification("Connected ($activeLabel)")
         } catch (e: Exception) {
             appendLog("FATAL: ${e.message}")
@@ -214,7 +217,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             commandServer?.closeService()
             commandServer?.close()
             commandServer = null
-            isCorePaused = false
             tunFd?.close()
             tunFd = null
         } catch (_: Exception) {
@@ -229,21 +231,24 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (powerReceiver != null) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                when (intent?.action) {
-                    Intent.ACTION_SCREEN_OFF -> setCorePausedState(true)
-                    Intent.ACTION_SCREEN_ON -> setCorePausedState(false)
-                    PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
-                        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-                        if (pm != null) setCorePausedState(pm.isDeviceIdleMode)
+                val server = commandServer ?: return
+                if (intent?.action == PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) {
+                    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    if (pm?.isDeviceIdleMode == false) {
+                        runCatching {
+                            val method = server.javaClass.methods.firstOrNull {
+                                it.name == "wake" && it.parameterCount == 0
+                            }
+                            if (method != null) {
+                                method.invoke(server)
+                                appendLog("INFO: Core power state -> wake (Doze exit)")
+                            }
+                        }
                     }
                 }
             }
         }
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_OFF)
-            addAction(Intent.ACTION_SCREEN_ON)
-            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
-        }
+        val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -259,22 +264,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             runCatching { unregisterReceiver(receiver) }
         }
         powerReceiver = null
-    }
-
-    private fun setCorePausedState(paused: Boolean) {
-        val server = commandServer ?: return
-        if (isCorePaused == paused) return
-        isCorePaused = paused
-        val methodName = if (paused) "pause" else "wake"
-        runCatching {
-            val method = server.javaClass.methods.firstOrNull {
-                it.name == methodName && it.parameterCount == 0
-            }
-            if (method != null) {
-                method.invoke(server)
-                appendLog("INFO: Core power state -> $methodName")
-            }
-        }
     }
 
     override fun openTun(options: TunOptions): Int {
