@@ -22,12 +22,29 @@ object SecureStorage {
     private const val IV_LENGTH_BYTES = 12
     private const val TAG_LENGTH_BITS = 128
 
+    @Volatile
+    private var cachedKey: SecretKey? = null
+
     internal fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private fun getOrCreateKey(): SecretKey {
+    @Synchronized
+    private fun getOrCreateKey(forceRegenerate: Boolean = false): SecretKey {
+        if (!forceRegenerate) {
+            cachedKey?.let { return it }
+        } else {
+            cachedKey = null
+        }
+
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        if (forceRegenerate) {
+            runCatching { keyStore.deleteEntry(KEY_ALIAS) }
+        } else {
+            (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let {
+                cachedKey = it
+                return it
+            }
+        }
 
         val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         keyGen.init(
@@ -40,7 +57,19 @@ object SecureStorage {
                 .setKeySize(256)
                 .build()
         )
-        return keyGen.generateKey()
+        return keyGen.generateKey().also { cachedKey = it }
+    }
+
+    private fun encryptBytes(plain: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+            init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        }
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plain)
+        return ByteArray(iv.size + ciphertext.size).apply {
+            System.arraycopy(iv, 0, this, 0, iv.size)
+            System.arraycopy(ciphertext, 0, this, iv.size, ciphertext.size)
+        }
     }
 
     fun saveLinks(context: Context, rawLinks: String) {
@@ -50,15 +79,12 @@ object SecureStorage {
             return
         }
 
-        val cipher = Cipher.getInstance(TRANSFORMATION).apply {
-            init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        }
-        val iv = cipher.iv
-        val ciphertext = cipher.doFinal(trimmed.toByteArray(Charsets.UTF_8))
-        val combined = ByteArray(iv.size + ciphertext.size).apply {
-            System.arraycopy(iv, 0, this, 0, iv.size)
-            System.arraycopy(ciphertext, 0, this, iv.size, ciphertext.size)
-        }
+        val plain = trimmed.toByteArray(Charsets.UTF_8)
+        val combined = runCatching { encryptBytes(plain) }
+            .getOrElse {
+                getOrCreateKey(forceRegenerate = true)
+                encryptBytes(plain)
+            }
 
         prefs(context).edit()
             .putString(KEY_ENCRYPTED_LINKS, Base64.encodeToString(combined, Base64.NO_WRAP))
@@ -87,6 +113,7 @@ object SecureStorage {
             }
             String(cipher.doFinal(combined, IV_LENGTH_BYTES, combined.size - IV_LENGTH_BYTES), Charsets.UTF_8)
         }.getOrElse {
+            getOrCreateKey(forceRegenerate = true)
             wipeLinks(context)
             ""
         }

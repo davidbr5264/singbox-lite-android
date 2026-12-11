@@ -3,6 +3,7 @@ package com.example.singboxlite.vpn
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -16,8 +17,10 @@ import android.net.VpnService
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.service.quicksettings.TileService
 import android.system.Os
+import com.example.singboxlite.MainActivity
 import com.example.singboxlite.R
 import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.PerAppMode
@@ -32,6 +35,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
@@ -80,22 +84,36 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private val dnsExecutor: ExecutorService = ThreadPoolExecutor(
         0, 2, 10L, TimeUnit.SECONDS, LinkedBlockingQueue()
     )
+    private val isDestroying = AtomicBoolean(false)
 
+    @Volatile
     private var commandServer: CommandServer? = null
+    @Volatile
     private var tunFd: ParcelFileDescriptor? = null
+    @Volatile
+    private var activeUnderlyingNetwork: Network? = null
+
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastReportedInterface: String = ""
     private var lastNotificationStatus: String = ""
-
-    @Volatile
-    private var activeUnderlyingNetwork: Network? = null
     private var pendingPerAppMode: PerAppMode? = null
     private var pendingPerAppPackages: Set<String>? = null
+    private var contentIntent: PendingIntent? = null
 
     override fun onCreate() {
         super.onCreate()
         getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "VPN Status", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, "VPN Status", NotificationManager.IMPORTANCE_LOW).apply {
+                setShowBadge(false)
+            }
+        )
+        contentIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
 
@@ -130,26 +148,51 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     }
 
                 startForeground(NOTIFICATION_ID, buildNotification("Connecting..."))
-                coreExecutor.execute { startCore(configJson, logFile, selectedNode) }
+                if (!coreExecutor.isShutdown) {
+                    coreExecutor.execute {
+                        withStartupWakeLock("singbox:start") {
+                            startCore(configJson, logFile, selectedNode)
+                        }
+                    }
+                }
             }
             ACTION_RELOAD -> {
                 val server = commandServer ?: return START_STICKY
                 val logFile = VpnStateBridge.logFile(this)
-                coreExecutor.execute {
-                    runCatching {
-                        val (updatedJson, selectedNode) = buildConfigForIntent(intent, logFile)
-                        server.startOrReloadService(updatedJson, OverrideOptions())
-                        val activeLabel = selectedNode ?: "Auto (Fastest)"
-                        appendLog("INFO: Switched active outbound -> $activeLabel")
-                        updateNotification("Connected ($activeLabel)")
-                    }.onFailure {
-                        appendLog("ERROR: Node switch failed: ${it.message}")
+                if (!coreExecutor.isShutdown) {
+                    coreExecutor.execute {
+                        withStartupWakeLock("singbox:reload") {
+                            runCatching {
+                                val (updatedJson, selectedNode) = buildConfigForIntent(intent, logFile)
+                                server.startOrReloadService(updatedJson, OverrideOptions())
+                                val activeLabel = selectedNode ?: "Auto (Fastest)"
+                                appendLog("INFO: Switched active outbound -> $activeLabel")
+                                updateNotification("Connected ($activeLabel)")
+                            }.onFailure {
+                                appendLog("ERROR: Node switch failed: ${it.message}")
+                            }
+                        }
                     }
                 }
             }
             ACTION_STOP -> stopCore()
         }
         return START_STICKY
+    }
+
+    private inline fun withStartupWakeLock(tag: String, block: () -> Unit) {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wl = runCatching {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, tag)?.apply {
+                setReferenceCounted(false)
+                acquire(15_000L)
+            }
+        }.getOrNull()
+        try {
+            block()
+        } finally {
+            runCatching { if (wl?.isHeld == true) wl.release() }
+        }
     }
 
     private fun setRunningState(running: Boolean) {
@@ -159,13 +202,16 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    @Synchronized
     private fun closeActiveCore() {
         runCatching { unregisterDefaultNetworkCallback() }
-        runCatching { commandServer?.closeService() }
-        runCatching { commandServer?.close() }
+        val srv = commandServer
         commandServer = null
-        runCatching { tunFd?.close() }
+        runCatching { srv?.closeService() }
+        runCatching { srv?.close() }
+        val fd = tunFd
         tunFd = null
+        runCatching { fd?.close() }
     }
 
     private fun startCore(configJson: String, logFile: File, selectedNode: String?) {
@@ -206,7 +252,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         closeActiveCore()
         setRunningState(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (!isDestroying.get()) {
+            stopSelf()
+        }
     }
 
     private inline fun RoutePrefixIterator.forEachNonLoopback(action: (String, Int) -> Unit) {
@@ -550,6 +598,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             .setContentTitle("sing-box Lite")
             .setContentText(status)
             .setSmallIcon(R.drawable.ic_vpn_tile)
+            .setContentIntent(contentIntent)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
             .build()
     }
 
@@ -571,6 +622,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun onDestroy() {
+        isDestroying.set(true)
         stopCore()
         dnsExecutor.shutdownNow()
         coreExecutor.shutdownNow()

@@ -75,11 +75,14 @@ class MainActivity : Activity() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(4) { r ->
+    private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(6) { r ->
         Thread(r, "sb-ui-io").apply { isDaemon = true }
     }
     private val destroyed = AtomicBoolean(false)
     private var isResumed = false
+    private var lastLogStamp: Long = -1L
+    @Volatile
+    private var cachedInstalledApps: List<InstalledAppInfo>? = null
 
     private var shareInput: String = ""
     private var strictTlsVerify: Boolean = true
@@ -187,6 +190,7 @@ class MainActivity : Activity() {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
             latencyMap.clear()
+            cachedInstalledApps = null
         }
     }
 
@@ -324,6 +328,7 @@ class MainActivity : Activity() {
             selectedNodeTag = null
             latencyMap.clear()
             VpnStateBridge.clearLogs(this)
+            lastLogStamp = -1L
             logsView.text = "No warnings or errors logged."
             setBanner("Encrypted credentials and logs wiped from device.")
         }
@@ -657,6 +662,10 @@ class MainActivity : Activity() {
         }.getOrDefault(-1)
 
     private fun refreshLogs() {
+        val file = VpnStateBridge.logFile(this)
+        val stamp = if (file.exists()) (file.lastModified() xor (file.length() shl 16)) else 0L
+        if (stamp == lastLogStamp) return
+        lastLogStamp = stamp
         val lines = VpnStateBridge.readRecentLogs(this)
         logsView.text = if (lines.isEmpty()) "No warnings or errors logged." else lines.joinToString("\n")
     }
@@ -873,8 +882,12 @@ class MainActivity : Activity() {
 
         dialog.show()
 
-        ioExecutor.execute {
+        cachedInstalledApps?.let { cached ->
+            allApps = cached
+            if (draftMode != PerAppMode.ALL) renderApps()
+        } ?: ioExecutor.execute {
             val loaded = PerAppPrefs.loadInstalledApps(this@MainActivity)
+            cachedInstalledApps = loaded
             if (!destroyed.get()) {
                 mainHandler.post {
                     allApps = loaded
