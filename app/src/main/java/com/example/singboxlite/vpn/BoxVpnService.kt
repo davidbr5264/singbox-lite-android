@@ -24,11 +24,11 @@ import com.example.singboxlite.config.PerAppMode
 import com.example.singboxlite.config.PerAppPrefs
 import com.example.singboxlite.config.SecureStorage
 import io.nekohasekai.libbox.*
-import kotlinx.coroutines.*
 import java.io.File
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -74,9 +74,11 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             Intent(context, BoxVpnService::class.java).apply { action = ACTION_STOP }
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val coreExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "sb-core").apply { isDaemon = true }
+    }
     private val dnsExecutor: ExecutorService = ThreadPoolExecutor(
-        0, 2, 15L, TimeUnit.SECONDS, LinkedBlockingQueue()
+        0, 2, 10L, TimeUnit.SECONDS, LinkedBlockingQueue()
     )
 
     private var commandServer: CommandServer? = null
@@ -128,12 +130,12 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     }
 
                 startForeground(NOTIFICATION_ID, buildNotification("Connecting..."))
-                serviceScope.launch { startCore(configJson, logFile, selectedNode) }
+                coreExecutor.execute { startCore(configJson, logFile, selectedNode) }
             }
             ACTION_RELOAD -> {
                 val server = commandServer ?: return START_STICKY
                 val logFile = VpnStateBridge.logFile(this)
-                serviceScope.launch {
+                coreExecutor.execute {
                     runCatching {
                         val (updatedJson, selectedNode) = buildConfigForIntent(intent, logFile)
                         server.startOrReloadService(updatedJson, OverrideOptions())
@@ -193,6 +195,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             val activeLabel = selectedNode ?: "Auto"
             appendLog("INFO: Tunnel active ($activeLabel | 32MiB cap | TUN 1400 MTU).")
             updateNotification("Connected ($activeLabel)")
+            System.gc()
         } catch (e: Exception) {
             appendLog("FATAL: ${e.message}")
             stopCore()
@@ -555,6 +558,13 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(status))
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND) {
+            System.gc()
+        }
+    }
+
     override fun onRevoke() {
         stopCore()
         super.onRevoke()
@@ -563,7 +573,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun onDestroy() {
         stopCore()
         dnsExecutor.shutdownNow()
-        serviceScope.cancel()
+        coreExecutor.shutdownNow()
         super.onDestroy()
     }
 }

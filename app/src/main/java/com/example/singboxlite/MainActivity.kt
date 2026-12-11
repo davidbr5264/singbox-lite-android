@@ -10,13 +10,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
@@ -37,7 +38,6 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
-import androidx.core.content.ContextCompat
 import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.InstalledAppInfo
 import com.example.singboxlite.config.NodeSummary
@@ -47,29 +47,24 @@ import com.example.singboxlite.config.SecureStorage
 import com.example.singboxlite.vpn.BoxTileService
 import com.example.singboxlite.vpn.BoxVpnService
 import com.example.singboxlite.vpn.VpnStateBridge
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
 
     companion object {
         private const val REQ_VPN_PERMISSION = 1001
         private const val REQ_POST_NOTIFICATIONS = 1002
+        private const val LOG_POLL_MS = 2000L
+        private const val PARSE_DEBOUNCE_MS = 220L
 
         private const val BG_DARK = 0xFF121212.toInt()
         private const val SURFACE_DARK = 0xFF1E1E1E.toInt()
+        private const val SELECTED_BG = 0xFF1E293B.toInt()
         private const val BORDER_MUTED = 0xFF3A3A3A.toInt()
         private const val ACCENT_BLUE = 0xFF8AB4F8.toInt()
         private const val TEXT_PRIMARY = 0xFFEDEDED.toInt()
@@ -79,9 +74,12 @@ class MainActivity : Activity() {
         private const val PING_AMBER = 0xFFFDD663.toInt()
     }
 
-    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var logPollJob: Job? = null
-    private var isForeground = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "sb-ui-io").apply { isDaemon = true }
+    }
+    private val destroyed = AtomicBoolean(false)
+    private var isResumed = false
 
     private var shareInput: String = ""
     private var strictTlsVerify: Boolean = true
@@ -103,6 +101,18 @@ class MainActivity : Activity() {
     private lateinit var pingAllBtn: Button
     private lateinit var nodesContainer: LinearLayout
     private lateinit var logsView: TextView
+
+    private val parseRunnable = Runnable {
+        if (!destroyed.get()) reparseNodes(initial = false)
+    }
+
+    private val logPollRunnable = object : Runnable {
+        override fun run() {
+            if (!isResumed || destroyed.get()) return
+            refreshLogs()
+            mainHandler.postDelayed(this, LOG_POLL_MS)
+        }
+    }
 
     private val vpnStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -135,8 +145,7 @@ class MainActivity : Activity() {
         refreshLogs()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
         }
@@ -144,32 +153,47 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        isForeground = true
-        ContextCompat.registerReceiver(
-            this,
-            vpnStateReceiver,
-            IntentFilter(VpnStateBridge.ACTION_VPN_STATE_CHANGED),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
-        startLogPolling()
+        val filter = IntentFilter(VpnStateBridge.ACTION_VPN_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(vpnStateReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(vpnStateReceiver, filter)
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        isResumed = true
         isRunning = VpnStateBridge.isRunning(this)
         updateConnectionUi()
         refreshLogs()
+        mainHandler.removeCallbacks(logPollRunnable)
+        mainHandler.postDelayed(logPollRunnable, LOG_POLL_MS)
+    }
+
+    override fun onPause() {
+        isResumed = false
+        mainHandler.removeCallbacks(logPollRunnable)
+        super.onPause()
     }
 
     override fun onStop() {
-        isForeground = false
-        logPollJob?.cancel()
         runCatching { unregisterReceiver(vpnStateReceiver) }
         super.onStop()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            latencyMap.clear()
+        }
+    }
+
     override fun onDestroy() {
-        uiScope.cancel()
+        destroyed.set(true)
+        mainHandler.removeCallbacksAndMessages(null)
+        ioExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -226,7 +250,8 @@ class MainActivity : Activity() {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     shareInput = s?.toString().orEmpty()
-                    reparseNodes(initial = false)
+                    mainHandler.removeCallbacks(parseRunnable)
+                    mainHandler.postDelayed(parseRunnable, PARSE_DEBOUNCE_MS)
                 }
             })
         }
@@ -430,7 +455,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = roundedBox(
-                    fillColor = if (autoSelected) 0xFF1E293B.toInt() else SURFACE_DARK,
+                    fillColor = if (autoSelected) SELECTED_BG else SURFACE_DARK,
                     strokeColor = if (autoSelected) ACCENT_BLUE else BORDER_MUTED,
                     strokeDp = if (autoSelected) 2 else 1
                 )
@@ -446,7 +471,7 @@ class MainActivity : Activity() {
                         setTypeface(null, Typeface.BOLD)
                     })
                     addView(TextView(this@MainActivity).apply {
-                        text = "urltest probes every 3m and picks fastest node"
+                        text = "urltest probes every 10m (pauses when idle)"
                         setTextColor(TEXT_SECONDARY)
                         textSize = 12f
                     })
@@ -485,7 +510,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = roundedBox(
-                    fillColor = if (isSelected) 0xFF1E293B.toInt() else SURFACE_DARK,
+                    fillColor = if (isSelected) SELECTED_BG else SURFACE_DARK,
                     strokeColor = if (isSelected) ACCENT_BLUE else BORDER_MUTED,
                     strokeDp = if (isSelected) 2 else 1
                 )
@@ -535,9 +560,14 @@ class MainActivity : Activity() {
                     minWidth = 0
                     setPadding(dp(6), dp(4), dp(4), dp(4))
                     setOnClickListener {
-                        uiScope.launch {
-                            latencyMap[node.tag] = measureTcpPingMs(node.server, node.port)
-                            renderNodeList()
+                        ioExecutor.execute {
+                            val ms = measureTcpPingMs(node.server, node.port)
+                            if (!destroyed.get()) {
+                                mainHandler.post {
+                                    latencyMap[node.tag] = ms
+                                    renderNodeList()
+                                }
+                            }
                         }
                     }
                 })
@@ -562,6 +592,8 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun connectWithValidation() {
+        mainHandler.removeCallbacks(parseRunnable)
+        reparseNodes(initial = false)
         if (parsedNodes.isEmpty()) {
             setBanner("No valid vless, hy2, tuic, trojan, ss, or anytls links found.", isError = true)
             return
@@ -589,39 +621,40 @@ class MainActivity : Activity() {
     }
 
     private fun pingAllNodes() {
-        if (parsedNodes.isEmpty() || isPingingAll) return
-        uiScope.launch {
-            isPingingAll = true
-            renderNodeList()
-            val results = coroutineScope {
-                parsedNodes.map { node ->
-                    async { node.tag to measureTcpPingMs(node.server, node.port) }
-                }.awaitAll()
+        val snapshot = parsedNodes.toList()
+        if (snapshot.isEmpty() || isPingingAll) return
+        isPingingAll = true
+        renderNodeList()
+
+        Thread({
+            val latch = CountDownLatch(snapshot.size)
+            val results = java.util.concurrent.ConcurrentHashMap<String, Int>()
+            for (node in snapshot) {
+                ioExecutor.execute {
+                    try {
+                        results[node.tag] = measureTcpPingMs(node.server, node.port)
+                    } finally {
+                        latch.countDown()
+                    }
+                }
             }
-            latencyMap.putAll(results)
-            isPingingAll = false
-            renderNodeList()
-        }
+            runCatching { latch.await() }
+            if (!destroyed.get()) {
+                mainHandler.post {
+                    latencyMap.putAll(results)
+                    isPingingAll = false
+                    renderNodeList()
+                }
+            }
+        }, "sb-ping-coord").apply { isDaemon = true }.start()
     }
 
-    private suspend fun measureTcpPingMs(host: String, port: Int, timeoutMs: Int = 3000): Int =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val start = SystemClock.elapsedRealtime()
-                Socket().use { it.connect(InetSocketAddress(host, port), timeoutMs) }
-                (SystemClock.elapsedRealtime() - start).toInt().coerceAtLeast(1)
-            }.getOrDefault(-1)
-        }
-
-    private fun startLogPolling() {
-        logPollJob?.cancel()
-        logPollJob = uiScope.launch {
-            while (isActive && isForeground) {
-                refreshLogs()
-                delay(1500)
-            }
-        }
-    }
+    private fun measureTcpPingMs(host: String, port: Int, timeoutMs: Int = 3000): Int =
+        runCatching {
+            val start = SystemClock.elapsedRealtime()
+            Socket().use { it.connect(InetSocketAddress(host, port), timeoutMs) }
+            (SystemClock.elapsedRealtime() - start).toInt().coerceAtLeast(1)
+        }.getOrDefault(-1)
 
     private fun refreshLogs() {
         val lines = VpnStateBridge.readRecentLogs(this)
@@ -840,10 +873,15 @@ class MainActivity : Activity() {
 
         dialog.show()
 
-        uiScope.launch {
-            allApps = withContext(Dispatchers.IO) { PerAppPrefs.loadInstalledApps(this@MainActivity) }
-            if (dialog.isShowing && draftMode != PerAppMode.ALL) {
-                renderApps()
+        ioExecutor.execute {
+            val loaded = PerAppPrefs.loadInstalledApps(this@MainActivity)
+            if (!destroyed.get()) {
+                mainHandler.post {
+                    allApps = loaded
+                    if (dialog.isShowing && draftMode != PerAppMode.ALL) {
+                        renderApps()
+                    }
+                }
             }
         }
     }

@@ -13,7 +13,7 @@ object VpnStateBridge {
 
     private const val STATE_FILE_NAME = "vpn_running.state"
     private const val LOG_FILE_NAME = "singbox.log"
-    private const val MAX_LOG_BYTES = 48 * 1024L
+    private const val MAX_LOG_BYTES = 16 * 1024L
 
     private val secretUriRegex = Regex(
         """(vless|hy2|hysteria2|tuic|trojan|ss|anytls)://[^\s"']+""",

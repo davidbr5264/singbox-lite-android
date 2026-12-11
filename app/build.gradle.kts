@@ -33,10 +33,18 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            vcsInfo {
+                include = false
+            }
         }
         debug {
             isMinifyEnabled = false
         }
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 
     compileOptions {
@@ -46,6 +54,11 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+        freeCompilerArgs += listOf(
+            "-Xno-param-assertions",
+            "-Xno-call-assertions",
+            "-Xno-receiver-assertions"
+        )
     }
 
     packaging {
@@ -57,6 +70,8 @@ android {
                 "/META-INF/{AL2.0,LGPL2.1}",
                 "META-INF/*.version",
                 "META-INF/DEPENDENCIES",
+                "META-INF/*.kotlin_module",
+                "kotlin/**",
                 "DebugProbesKt.bin"
             )
         }
@@ -65,6 +80,4 @@ android {
 
 dependencies {
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
-    implementation("androidx.core:core-ktx:1.15.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }

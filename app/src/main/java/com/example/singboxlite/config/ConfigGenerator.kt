@@ -86,7 +86,8 @@ object ConfigGenerator {
                         put("tag", "auto")
                         put("outbounds", JSONArray().apply { nodeTags.forEach { put(it) } })
                         put("url", "https://1.1.1.1/generate_204")
-                        put("interval", "3m")
+                        put("interval", "10m")
+                        put("idle_timeout", "30m")
                         put("tolerance", 50)
                         put("interrupt_exist_connections", false)
                     })
@@ -231,8 +232,8 @@ object ConfigGenerator {
         put("connect_timeout", "5s")
         if (isDomain) put("domain_resolver", "local_dns")
         if (isTcpBased) {
-            put("tcp_keep_alive", "45s")
-            put("tcp_keep_alive_interval", "15s")
+            put("tcp_keep_alive", "5m")
+            put("tcp_keep_alive_interval", "75s")
         }
     }
 
