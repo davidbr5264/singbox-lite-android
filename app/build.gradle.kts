@@ -63,7 +63,7 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
         resources {
             excludes += setOf(
@@ -72,7 +72,10 @@ android {
                 "META-INF/DEPENDENCIES",
                 "META-INF/*.kotlin_module",
                 "kotlin/**",
-                "DebugProbesKt.bin"
+                "kotlin-tooling-metadata.json",
+                "DebugProbesKt.bin",
+                "**/*.proto",
+                "**/*.properties"
             )
         }
     }

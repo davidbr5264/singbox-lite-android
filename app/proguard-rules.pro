@@ -1,5 +1,7 @@
 -optimizationpasses 5
 -allowaccessmodification
+-repackageclasses 'o'
+-overloadaggressively
 
 -keep class io.nekohasekai.libbox.**$* { *; }
 -keep class * implements io.nekohasekai.libbox.PlatformInterface { *; }
