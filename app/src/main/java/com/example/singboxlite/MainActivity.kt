@@ -50,6 +50,7 @@ import com.example.singboxlite.vpn.VpnStateBridge
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -633,12 +634,15 @@ class MainActivity : Activity() {
 
         Thread({
             val latch = CountDownLatch(snapshot.size)
+            val permits = Semaphore(6)
             val results = java.util.concurrent.ConcurrentHashMap<String, Int>()
             for (node in snapshot) {
                 ioExecutor.execute {
+                    permits.acquireUninterruptibly()
                     try {
                         results[node.tag] = measureTcpPingMs(node.server, node.port)
                     } finally {
+                        permits.release()
                         latch.countDown()
                     }
                 }
@@ -647,6 +651,14 @@ class MainActivity : Activity() {
             if (!destroyed.get()) {
                 mainHandler.post {
                     latencyMap.putAll(results)
+                    parsedNodes = parsedNodes.sortedBy { node ->
+                        val ms = latencyMap[node.tag]
+                        when {
+                            ms == null -> Int.MAX_VALUE - 1
+                            ms < 0 -> Int.MAX_VALUE
+                            else -> ms
+                        }
+                    }
                     isPingingAll = false
                     renderNodeList()
                 }
