@@ -34,6 +34,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -100,6 +101,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var pendingPerAppPackages: Set<String>? = null
     private var contentIntent: PendingIntent? = null
     private var disconnectAction: Notification.Action? = null
+    private val ifIndexCache = ConcurrentHashMap<String, Int>()
 
     override fun onCreate() {
         super.onCreate()
@@ -411,6 +413,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         defaultNetworkCallback = null
         activeUnderlyingNetwork = null
         lastReportedInterface = ""
+        ifIndexCache.clear()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && tunFd != null) {
             runCatching { setUnderlyingNetworks(null) }
         }
@@ -463,7 +466,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
 
         val ifName = lp.interfaceName ?: return
-        val ifIndex = runCatching { NetworkInterface.getByName(ifName)?.index ?: -1 }.getOrDefault(-1)
+        val ifIndex = ifIndexCache[ifName] ?: runCatching {
+            NetworkInterface.getByName(ifName)?.index ?: -1
+        }.getOrDefault(-1).also { idx -> if (idx >= 0) ifIndexCache[ifName] = idx }
         if (ifIndex < 0) return
 
         val isExpensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
