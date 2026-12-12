@@ -99,6 +99,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var pendingPerAppMode: PerAppMode? = null
     private var pendingPerAppPackages: Set<String>? = null
     private var contentIntent: PendingIntent? = null
+    private var disconnectAction: Notification.Action? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -115,6 +116,17 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            stopIntent(this),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        disconnectAction = Notification.Action.Builder(
+            null,
+            "Disconnect",
+            stopPendingIntent
+        ).build()
     }
 
     private fun buildConfigForIntent(intent: Intent?, logFile: File): Pair<String, String?> {
@@ -601,6 +613,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             .setContentIntent(contentIntent)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
+            .apply { disconnectAction?.let(::addAction) }
             .build()
     }
 
