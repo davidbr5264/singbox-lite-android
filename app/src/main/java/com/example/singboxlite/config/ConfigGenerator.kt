@@ -4,7 +4,6 @@ import android.net.Uri
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URLDecoder
 
 data class NodeSummary(
     val tag: String,
@@ -260,11 +259,24 @@ object ConfigGenerator {
             parseSingleNode(link, idx + 1, strictTlsVerify)
         }
 
+    private fun normalizeLegacyShadowsocksUri(link: String): String {
+        if (!link.startsWith("ss://", ignoreCase = true) || link.contains("@")) return link
+        val bodyAndFrag = link.substring(5)
+        val hashIdx = bodyAndFrag.indexOf('#')
+        val encoded = if (hashIdx >= 0) bodyAndFrag.substring(0, hashIdx) else bodyAndFrag
+        val fragment = if (hashIdx >= 0) bodyAndFrag.substring(hashIdx) else ""
+        val decoded = runCatching {
+            String(Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING), Charsets.UTF_8)
+        }.getOrNull() ?: return link
+        return if (decoded.contains("@")) "ss://$decoded$fragment" else link
+    }
+
     private fun parseSingleNode(
-        link: String,
+        rawLink: String,
         index: Int,
         strictTlsVerify: Boolean
     ): ParsedNode? {
+        val link = normalizeLegacyShadowsocksUri(rawLink)
         val uri = runCatching { Uri.parse(link) }.getOrNull() ?: return null
         val scheme = uri.scheme?.lowercase() ?: return null
         val host = uri.host?.trim('[', ']')?.takeIf { it.isNotEmpty() } ?: return null
@@ -281,9 +293,7 @@ object ConfigGenerator {
         }
 
         val userInfo = uri.userInfo.orEmpty()
-        val displayName = uri.fragment?.takeIf { it.isNotBlank() }?.let {
-            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it)
-        } ?: "$scheme-$index"
+        val displayName = uri.fragment?.takeIf { it.isNotBlank() }?.let(Uri::decode) ?: "$scheme-$index"
         val tag = "$displayName (#$index)"
         val domainHost = host.takeIf { !isIpLiteral(it) }
         val isDomain = domainHost != null
@@ -321,7 +331,7 @@ object ConfigGenerator {
         strictTlsVerify: Boolean
     ): JSONObject {
         val security = getParam(uri, "security")?.lowercase() ?: "none"
-        val flow = getParam(uri, "flow").orEmpty()
+        val flow = getParam(uri, "flow").orEmpty().removeSuffix("-udp443")
         val type = getParam(uri, "type") ?: "tcp"
         val hasTls = security == "tls" || security == "reality"
 
