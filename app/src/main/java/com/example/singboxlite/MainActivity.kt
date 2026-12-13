@@ -28,6 +28,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
@@ -49,10 +50,11 @@ import com.example.singboxlite.vpn.BoxVpnService
 import com.example.singboxlite.vpn.VpnStateBridge
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Semaphore
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
@@ -61,7 +63,7 @@ class MainActivity : Activity() {
         private const val REQ_VPN_PERMISSION = 1001
         private const val REQ_POST_NOTIFICATIONS = 1002
         private const val LOG_POLL_MS = 2000L
-        private const val PARSE_DEBOUNCE_MS = 220L
+        private const val PARSE_DEBOUNCE_MS = 250L
 
         private const val BG_DARK = 0xFF121212.toInt()
         private const val SURFACE_DARK = 0xFF1E1E1E.toInt()
@@ -76,12 +78,13 @@ class MainActivity : Activity() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(6) { r ->
+    private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(7) { r ->
         Thread(r, "sb-ui-io").apply { isDaemon = true }
     }
     private val destroyed = AtomicBoolean(false)
     private var isResumed = false
     private var lastLogStamp: Long = -1L
+    private var linksDirty = false
     @Volatile
     private var cachedInstalledApps: List<InstalledAppInfo>? = null
 
@@ -107,7 +110,10 @@ class MainActivity : Activity() {
     private lateinit var logsView: TextView
 
     private val parseRunnable = Runnable {
-        if (!destroyed.get()) reparseNodes(initial = false)
+        if (!destroyed.get()) {
+            reparseNodes(initial = false)
+            persistLinksIfDirty()
+        }
     }
 
     private val logPollRunnable = object : Runnable {
@@ -133,7 +139,9 @@ class MainActivity : Activity() {
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
         )
+        @Suppress("DEPRECATION")
         window.statusBarColor = BG_DARK
+        @Suppress("DEPRECATION")
         window.navigationBarColor = BG_DARK
 
         shareInput = SecureStorage.loadLinks(this)
@@ -179,6 +187,8 @@ class MainActivity : Activity() {
     override fun onPause() {
         isResumed = false
         mainHandler.removeCallbacks(logPollRunnable)
+        mainHandler.removeCallbacks(parseRunnable)
+        persistLinksIfDirty()
         super.onPause()
     }
 
@@ -210,6 +220,14 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun persistLinksIfDirty() {
+        if (!linksDirty) return
+        linksDirty = false
+        SecureStorage.saveLinks(this, shareInput)
+    }
+
+    private fun latencyKey(node: NodeSummary): String = "${node.tag}|${node.server}:${node.port}"
+
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
@@ -229,6 +247,29 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(24))
+        }
+
+        scroll.setOnApplyWindowInsetsListener { _, insets ->
+            val (leftInset, topInset, rightInset, bottomInset) =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val sys = insets.getInsets(WindowInsets.Type.systemBars())
+                    intArrayOf(sys.left, sys.top, sys.right, sys.bottom)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intArrayOf(
+                        insets.systemWindowInsetLeft,
+                        insets.systemWindowInsetTop,
+                        insets.systemWindowInsetRight,
+                        insets.systemWindowInsetBottom
+                    )
+                }
+            root.setPadding(
+                dp(16) + leftInset,
+                dp(14) + topInset,
+                dp(16) + rightInset,
+                dp(24) + bottomInset
+            )
+            insets
         }
 
         root.addView(TextView(this).apply {
@@ -255,6 +296,7 @@ class MainActivity : Activity() {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     shareInput = s?.toString().orEmpty()
+                    linksDirty = true
                     mainHandler.removeCallbacks(parseRunnable)
                     mainHandler.postDelayed(parseRunnable, PARSE_DEBOUNCE_MS)
                 }
@@ -323,6 +365,7 @@ class MainActivity : Activity() {
                 }
         }
         val wipeBtn = makeActionButton("Wipe Secrets") {
+            linksDirty = false
             SecureStorage.wipeLinks(this)
             shareInput = ""
             linkInput.setText("")
@@ -433,6 +476,9 @@ class MainActivity : Activity() {
 
     private fun reparseNodes(initial: Boolean) {
         parsedNodes = runCatching { ConfigGenerator.extractNodeSummaries(shareInput) }.getOrDefault(emptyList())
+        val validKeys = parsedNodes.mapTo(HashSet()) { latencyKey(it) }
+        latencyMap.keys.retainAll(validKeys)
+
         if (selectedNodeTag != null && parsedNodes.none { it.tag == selectedNodeTag }) {
             selectedNodeTag = null
             SecureStorage.setSelectedNodeTag(this, null)
@@ -498,7 +544,8 @@ class MainActivity : Activity() {
 
         for (node in parsedNodes) {
             val isSelected = parsedNodes.size == 1 || selectedNodeTag == node.tag
-            val pingMs = latencyMap[node.tag]
+            val key = latencyKey(node)
+            val pingMs = latencyMap[key]
             val pingText = when {
                 pingMs == null -> "Ping"
                 pingMs < 0 -> "Timeout"
@@ -570,7 +617,7 @@ class MainActivity : Activity() {
                             val ms = measureTcpPingMs(node.server, node.port)
                             if (!destroyed.get()) {
                                 mainHandler.post {
-                                    latencyMap[node.tag] = ms
+                                    latencyMap[key] = ms
                                     renderNodeList()
                                 }
                             }
@@ -583,6 +630,7 @@ class MainActivity : Activity() {
     }
 
     private fun startTunnel() {
+        linksDirty = false
         SecureStorage.saveLinks(this, shareInput)
         SecureStorage.setSelectedNodeTag(this, selectedNodeTag)
         startForegroundService(
@@ -617,6 +665,7 @@ class MainActivity : Activity() {
         SecureStorage.setSelectedNodeTag(this, tag)
         val label = tag ?: "Auto (Fastest)"
         if (isRunning && shareInput.isNotBlank()) {
+            linksDirty = false
             SecureStorage.saveLinks(this, shareInput)
             startService(BoxVpnService.reloadIntent(this, strictTlsVerify, tag))
             setBanner("Hot-switched active node -> $label")
@@ -632,15 +681,16 @@ class MainActivity : Activity() {
         isPingingAll = true
         renderNodeList()
 
-        Thread({
+        ioExecutor.execute {
             val latch = CountDownLatch(snapshot.size)
             val permits = Semaphore(6)
-            val results = java.util.concurrent.ConcurrentHashMap<String, Int>()
+            val results = ConcurrentHashMap<String, Int>()
             for (node in snapshot) {
+                val key = latencyKey(node)
                 ioExecutor.execute {
                     permits.acquireUninterruptibly()
                     try {
-                        results[node.tag] = measureTcpPingMs(node.server, node.port)
+                        results[key] = measureTcpPingMs(node.server, node.port)
                     } finally {
                         permits.release()
                         latch.countDown()
@@ -652,7 +702,7 @@ class MainActivity : Activity() {
                 mainHandler.post {
                     latencyMap.putAll(results)
                     parsedNodes = parsedNodes.sortedBy { node ->
-                        val ms = latencyMap[node.tag]
+                        val ms = latencyMap[latencyKey(node)]
                         when {
                             ms == null -> Int.MAX_VALUE - 1
                             ms < 0 -> Int.MAX_VALUE
@@ -663,7 +713,7 @@ class MainActivity : Activity() {
                     renderNodeList()
                 }
             }
-        }, "sb-ping-coord").apply { isDaemon = true }.start()
+        }
     }
 
     private fun measureTcpPingMs(host: String, port: Int, timeoutMs: Int = 3000): Int =
@@ -679,7 +729,8 @@ class MainActivity : Activity() {
         if (stamp == lastLogStamp) return
         lastLogStamp = stamp
         val lines = VpnStateBridge.readRecentLogs(this)
-        logsView.text = if (lines.isEmpty()) "No warnings or errors logged." else lines.joinToString("\n")
+        logsView.text = if (lines.isEmpty()) "No warnings or errors logged." else lines.joinToString("
+")
     }
 
     private fun requestQuickSettingsTile() {
@@ -827,7 +878,8 @@ class MainActivity : Activity() {
 
             for (app in currentFiltered.take(150)) {
                 val cb = CheckBox(this).apply {
-                    text = "${app.label}\n${app.packageName}"
+                    text = "${app.label}
+${app.packageName}"
                     textSize = 12.5f
                     setTextColor(TEXT_PRIMARY)
                     isChecked = draftSelected.contains(app.packageName)

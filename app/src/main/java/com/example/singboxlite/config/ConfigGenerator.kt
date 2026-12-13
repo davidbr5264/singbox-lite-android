@@ -29,7 +29,6 @@ object ConfigGenerator {
     fun buildConfigFromInput(
         rawInput: String,
         strictTlsVerify: Boolean = true,
-        logOutputPath: String? = null,
         selectedNodeTag: String? = null,
         cacheDbPath: String? = null
     ): String {
@@ -40,9 +39,10 @@ object ConfigGenerator {
 
         val proxyDomains = parsedNodes.mapNotNullTo(linkedSetOf()) { it.domainHost }
         val rootConfig = JSONObject().apply {
+            // Omit log.output so libbox routes all sing-box core logs through
+            // PlatformInterface.writeDebugMessage() for redaction & safe rotation.
             put("log", JSONObject().apply {
                 put("level", "warn")
-                if (logOutputPath != null) put("output", logOutputPath)
                 put("timestamp", true)
             })
 
@@ -285,14 +285,26 @@ object ConfigGenerator {
         }
     }
 
+    private fun decodeFlexibleBase64(input: String): String? {
+        val compact = input.filterNot { it.isWhitespace() }
+        if (compact.isEmpty()) return null
+        val standard = compact.replace('-', '+').replace('_', '/')
+        val padded = when (standard.length % 4) {
+            2 -> "$standard=="
+            3 -> "$standard="
+            else -> standard
+        }
+        return runCatching {
+            String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
+        }.getOrNull()
+    }
+
     private fun decodeInputLines(raw: String): List<String> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return emptyList()
 
         val expanded = if (!trimmed.contains("://")) {
-            runCatching {
-                String(Base64.decode(trimmed, Base64.DEFAULT or Base64.NO_WRAP), Charsets.UTF_8)
-            }.getOrDefault(trimmed)
+            decodeFlexibleBase64(trimmed) ?: trimmed
         } else {
             trimmed
         }
@@ -310,14 +322,23 @@ object ConfigGenerator {
 
     private fun normalizeLegacyShadowsocksUri(link: String): String {
         if (!link.startsWith("ss://", ignoreCase = true) || link.contains("@")) return link
-        val bodyAndFrag = link.substring(5)
-        val hashIdx = bodyAndFrag.indexOf('#')
-        val encoded = if (hashIdx >= 0) bodyAndFrag.substring(0, hashIdx) else bodyAndFrag
-        val fragment = if (hashIdx >= 0) bodyAndFrag.substring(hashIdx) else ""
-        val decoded = runCatching {
-            String(Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING), Charsets.UTF_8)
-        }.getOrNull() ?: return link
-        return if (decoded.contains("@")) "ss://$decoded$fragment" else link
+        val body = link.substring(5)
+        val hashIdx = body.indexOf('#')
+        val withoutFrag = if (hashIdx >= 0) body.substring(0, hashIdx) else body
+        val fragment = if (hashIdx >= 0) body.substring(hashIdx) else ""
+        val queryIdx = withoutFrag.indexOf('?')
+        val encoded = if (queryIdx >= 0) withoutFrag.substring(0, queryIdx) else withoutFrag
+        val query = if (queryIdx >= 0) withoutFrag.substring(queryIdx) else ""
+
+        val decoded = decodeFlexibleBase64(encoded) ?: return link
+        val atIdx = decoded.lastIndexOf('@')
+        if (atIdx <= 0) return link
+        val creds = decoded.substring(0, atIdx)
+        val hostPort = decoded.substring(atIdx + 1)
+        val colonIdx = creds.indexOf(':')
+        if (colonIdx <= 0) return link
+        val encodedUserInfo = "${Uri.encode(creds.substring(0, colonIdx))}:${Uri.encode(creds.substring(colonIdx + 1))}"
+        return "ss://$encodedUserInfo@$hostPort$query$fragment"
     }
 
     private fun parseSingleNode(
@@ -341,7 +362,7 @@ object ConfigGenerator {
             else -> return null
         }
 
-        val userInfo = uri.userInfo.orEmpty()
+        val userInfo = Uri.decode(uri.userInfo.orEmpty())
         val displayName = uri.fragment?.takeIf { it.isNotBlank() }?.let(Uri::decode) ?: "$scheme-$index"
         val tag = "$displayName (#$index)"
         val domainHost = host.takeIf { !isIpLiteral(it) }
@@ -516,9 +537,7 @@ object ConfigGenerator {
         val decoded = if (userInfo.contains(":")) {
             userInfo
         } else {
-            runCatching {
-                String(Base64.decode(userInfo, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING), Charsets.UTF_8)
-            }.getOrDefault(userInfo)
+            decodeFlexibleBase64(userInfo) ?: userInfo
         }
         val parts = decoded.split(":", limit = 2)
         val method = parts.getOrElse(0) { "aes-256-gcm" }.trim().lowercase()

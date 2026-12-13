@@ -23,25 +23,14 @@ data class InstalledAppInfo(
 )
 
 object PerAppPrefs {
-    private const val KEY_MODE = "per_app_mode"
-    private const val KEY_PACKAGES = "per_app_packages"
+    fun getMode(context: Context): PerAppMode =
+        PerAppMode.fromName(SecureStorage.getPerAppModeName(context))
 
-    fun getMode(context: Context): PerAppMode {
-        val prefs = SecureStorage.prefs(context)
-        return PerAppMode.fromName(prefs.getString(KEY_MODE, PerAppMode.ALL.name))
-    }
-
-    fun getSelectedPackages(context: Context): Set<String> {
-        val prefs = SecureStorage.prefs(context)
-        return prefs.getStringSet(KEY_PACKAGES, emptySet())?.toSet() ?: emptySet()
-    }
+    fun getSelectedPackages(context: Context): Set<String> =
+        SecureStorage.getPerAppPackageSet(context)
 
     fun saveSettings(context: Context, mode: PerAppMode, packages: Set<String>) {
-        SecureStorage.prefs(context)
-            .edit()
-            .putString(KEY_MODE, mode.name)
-            .putStringSet(KEY_PACKAGES, packages.toSet())
-            .apply()
+        SecureStorage.savePerAppSettings(context, mode.name, packages)
     }
 
     fun summaryText(mode: PerAppMode, selectedCount: Int): String = when (mode) {

@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.DnsResolver
 import android.net.IpPrefix
@@ -30,13 +31,14 @@ import io.nekohasekai.libbox.*
 import java.io.File
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
@@ -86,6 +88,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         0, 2, 10L, TimeUnit.SECONDS, LinkedBlockingQueue()
     )
     private val isDestroying = AtomicBoolean(false)
+    private val sessionGeneration = AtomicLong(0L)
 
     @Volatile
     private var commandServer: CommandServer? = null
@@ -131,7 +134,20 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         ).build()
     }
 
-    private fun buildConfigForIntent(intent: Intent?, logFile: File): Pair<String, String?> {
+    private fun enterForeground(status: String) {
+        val notification = buildNotification(status)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun buildConfigForIntent(intent: Intent?): Pair<String, String?> {
         val rawLinks = SecureStorage.loadLinks(this)
         val defaultStrictTls = SecureStorage.isStrictTlsVerify(this)
         val strictTls = intent?.getBooleanExtra(EXTRA_STRICT_TLS, defaultStrictTls) ?: defaultStrictTls
@@ -140,7 +156,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val json = ConfigGenerator.buildConfigFromInput(
             rawInput = rawLinks,
             strictTlsVerify = strictTls,
-            logOutputPath = logFile.absolutePath,
             selectedNodeTag = selectedNode,
             cacheDbPath = File(filesDir, "cache.db").absolutePath
         )
@@ -150,34 +165,37 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START, SERVICE_INTERFACE, null -> {
-                val logFile = VpnStateBridge.logFile(this)
+                enterForeground("Connecting...")
+                val gen = sessionGeneration.incrementAndGet()
                 pendingPerAppMode = intent?.getStringExtra(EXTRA_PER_APP_MODE)?.let(PerAppMode::fromName)
                 pendingPerAppPackages = intent?.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
 
-                val (configJson, selectedNode) = runCatching { buildConfigForIntent(intent, logFile) }
+                val (configJson, selectedNode) = runCatching { buildConfigForIntent(intent) }
                     .getOrElse {
                         appendLog("FATAL: ${it.message}")
-                        stopSelf()
+                        stopCore(asyncClose = false)
                         return START_NOT_STICKY
                     }
 
-                startForeground(NOTIFICATION_ID, buildNotification("Connecting..."))
                 if (!coreExecutor.isShutdown) {
                     coreExecutor.execute {
+                        if (sessionGeneration.get() != gen || isDestroying.get()) return@execute
                         withStartupWakeLock("singbox:start") {
-                            startCore(configJson, logFile, selectedNode)
+                            startCore(gen, configJson, selectedNode)
                         }
                     }
                 }
             }
             ACTION_RELOAD -> {
                 val server = commandServer ?: return START_STICKY
-                val logFile = VpnStateBridge.logFile(this)
+                val gen = sessionGeneration.get()
                 if (!coreExecutor.isShutdown) {
                     coreExecutor.execute {
+                        if (sessionGeneration.get() != gen || isDestroying.get()) return@execute
                         withStartupWakeLock("singbox:reload") {
                             runCatching {
-                                val (updatedJson, selectedNode) = buildConfigForIntent(intent, logFile)
+                                val (updatedJson, selectedNode) = buildConfigForIntent(intent)
+                                if (sessionGeneration.get() != gen) return@withStartupWakeLock
                                 server.startOrReloadService(updatedJson, OverrideOptions())
                                 val activeLabel = selectedNode ?: "Auto (Fastest)"
                                 appendLog("INFO: Switched active outbound -> $activeLabel")
@@ -189,7 +207,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     }
                 }
             }
-            ACTION_STOP -> stopCore()
+            ACTION_STOP -> {
+                sessionGeneration.incrementAndGet()
+                stopCore(asyncClose = true)
+            }
         }
         return START_STICKY
     }
@@ -228,12 +249,15 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         runCatching { fd?.close() }
     }
 
-    private fun startCore(configJson: String, logFile: File, selectedNode: String?) {
+    private fun startCore(gen: Long, configJson: String, selectedNode: String?) {
+        var localServer: CommandServer? = null
         try {
             if (commandServer != null || tunFd != null) {
                 closeActiveCore()
             }
-            runCatching { logFile.writeText("") }
+            if (sessionGeneration.get() != gen || isDestroying.get()) return
+
+            VpnStateBridge.clearLogs(this)
             runCatching {
                 Os.setenv("GOGC", "25", true)
                 Os.setenv("GOMEMLIMIT", "24MiB", true)
@@ -249,8 +273,19 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 }
             )
             val server = Libbox.newCommandServer(this, this)
+            localServer = server
             server.start()
             server.startOrReloadService(configJson, OverrideOptions())
+
+            if (sessionGeneration.get() != gen || isDestroying.get()) {
+                runCatching { server.closeService() }
+                runCatching { server.close() }
+                val fd = tunFd
+                tunFd = null
+                runCatching { fd?.close() }
+                return
+            }
+
             commandServer = server
             setRunningState(true)
             val activeLabel = selectedNode ?: "Auto"
@@ -258,17 +293,32 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             updateNotification("Connected ($activeLabel)")
             System.gc()
         } catch (e: Exception) {
+            if (commandServer == null && localServer != null) {
+                runCatching { localServer.closeService() }
+                runCatching { localServer.close() }
+            }
             appendLog("FATAL: ${e.message}")
-            stopCore()
+            if (sessionGeneration.get() == gen) {
+                stopCore(asyncClose = false)
+            }
         }
     }
 
-    private fun stopCore() {
-        closeActiveCore()
+    private fun stopCore(asyncClose: Boolean = true) {
         setRunningState(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
-        if (!isDestroying.get()) {
-            stopSelf()
+        if (asyncClose && !coreExecutor.isShutdown) {
+            coreExecutor.execute {
+                closeActiveCore()
+                if (!isDestroying.get()) {
+                    stopSelf()
+                }
+            }
+        } else {
+            closeActiveCore()
+            if (!isDestroying.get()) {
+                stopSelf()
+            }
         }
     }
 
@@ -554,7 +604,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             for (dns in rawDns) {
                 dns.hostAddress?.substringBefore('%')?.let(dnsList::add)
             }
-            val flags = 1 or (if (sysIf.supportsMulticast()) 16 else 0) or (if (sysIf.isPointToPoint) 8 else 2)
+            // Go net.Flags: FlagUp=1, FlagBroadcast=2, FlagPointToPoint=8, FlagMulticast=16, FlagRunning=32
+            val flags = 1 or 32 or (if (sysIf.supportsMulticast()) 16 else 0) or (if (sysIf.isPointToPoint) 8 else 2)
 
             io.nekohasekai.libbox.NetworkInterface().apply {
                 name = ifName
@@ -613,7 +664,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun registerMyInterface(name: String?) {}
     override fun tailscaleHostname(): String = ""
 
-    override fun serviceStop() = stopCore()
+    override fun serviceStop() {
+        sessionGeneration.incrementAndGet()
+        stopCore(asyncClose = true)
+    }
     override fun serviceReload() {}
     override fun getSystemProxyStatus(): SystemProxyStatus? = null
     override fun setSystemProxyEnabled(isEnabled: Boolean) {}
@@ -649,13 +703,15 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun onRevoke() {
-        stopCore()
+        sessionGeneration.incrementAndGet()
+        stopCore(asyncClose = true)
         super.onRevoke()
     }
 
     override fun onDestroy() {
         isDestroying.set(true)
-        stopCore()
+        sessionGeneration.incrementAndGet()
+        stopCore(asyncClose = false)
         dnsExecutor.shutdownNow()
         coreExecutor.shutdownNow()
         super.onDestroy()

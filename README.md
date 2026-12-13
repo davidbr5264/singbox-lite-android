@@ -1,13 +1,13 @@
 # sing-box Lite (Android)
 
-Minimalist, lightweight Android VPN client powered by `sing-box` (`libbox`), aligned with the `install.ps1` configuration generator, featuring per-app proxy routing, a Quick Settings status bar tile, and separate `armeabi-v7a` / `arm64-v8a` APKs.
+Minimalist, lightweight Android VPN client powered by `sing-box` (`libbox`), featuring per-app proxy routing, a Quick Settings status bar tile, AES-256-GCM Keystore credential encryption, and separate `armeabi-v7a` / `arm64-v8a` split APKs.
 
 ## Quick Cloud Build (Zero Local Setup)
 1. Push all files from this archive to the `main` branch of your GitHub repository.
 2. Open the **Actions** tab on GitHub and wait for **Build sing-box Lite APK** to complete.
 3. Download the APK artifact matching your device CPU architecture:
-   - **`singbox-lite-armeabi-v7a`** (`app-armeabi-v7a-debug.apk`) for 32-bit ARM devices
-   - **`singbox-lite-arm64-v8a`** (`app-arm64-v8a-debug.apk`) for 64-bit ARM devices
+   - **`singbox-lite-armeabi-v7a`** (`app-armeabi-v7a-release.apk`) for 32-bit ARM devices
+   - **`singbox-lite-arm64-v8a`** (`app-arm64-v8a-release.apk`) for 64-bit ARM devices
 
 ## Features
 - **Per-App Proxy Routing:** Route all apps, proxy only selected apps (Include mode), or bypass selected apps (Exclude mode) via Android `VpnService`.

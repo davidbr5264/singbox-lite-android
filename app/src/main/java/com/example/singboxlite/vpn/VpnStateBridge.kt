@@ -14,21 +14,22 @@ object VpnStateBridge {
 
     private const val STATE_FILE_NAME = "vpn_running.state"
     private const val LOG_FILE_NAME = "singbox.log"
+    private const val LOG_LOCK_NAME = "singbox_log.lock"
     private const val MAX_LOG_BYTES = 12 * 1024L
     private const val TAIL_READ_BYTES = 6 * 1024L
 
     private val secretUriRegex = Regex(
-        "(vless|hy2|hysteria2|tuic|trojan|ss|anytls)://[^\\s\"']+",
+        "(vless|hy2|hysteria2|tuic|trojan|ss|anytls)://[^\s"']+",
         RegexOption.IGNORE_CASE
     )
     private val uuidRegex = Regex(
         "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
     )
     private val secretParamRegex = Regex(
-        "(?i)\\b(pbk|sid|password|obfs-password|token|secret)=[^&\\s\"']+"
+        "(?i)\b(pbk|sid|password|obfs-password|token|secret)=[^&\s"']+"
     )
     private val authHeaderRegex = Regex(
-        "(?i)(authorization:\\s*)[^\\r\\n]+"
+        "(?i)(authorization:\s*)[^\r\n]+"
     )
 
     fun sanitizeLog(raw: String): String =
@@ -38,6 +39,16 @@ object VpnStateBridge {
             .replace(authHeaderRegex, "$1[REDACTED]")
 
     fun logFile(context: Context): File = File(context.filesDir, LOG_FILE_NAME)
+    private fun logLockFile(context: Context): File = File(context.filesDir, LOG_LOCK_NAME)
+
+    private inline fun <T> withLogLock(context: Context, crossinline block: () -> T): T {
+        context.filesDir.mkdirs()
+        return RandomAccessFile(logLockFile(context), "rw").use { raf ->
+            raf.channel.lock().use {
+                block()
+            }
+        }
+    }
 
     fun setRunning(context: Context, running: Boolean) {
         runCatching {
@@ -78,30 +89,36 @@ object VpnStateBridge {
             raf.readFully(buf)
         }
         val text = String(buf, Charsets.UTF_8)
-        return if (start > 0L) text.substringAfter('\n', text) else text
+        return if (start > 0L) text.substringAfter('
+', text) else text
     }
 
-    @Synchronized
     fun appendSanitizedLog(context: Context, rawLine: String) {
         val clean = sanitizeLog(rawLine).trimEnd()
         if (clean.isEmpty()) return
         runCatching {
-            val file = logFile(context)
-            if (file.exists() && file.length() > MAX_LOG_BYTES) {
-                val tail = readTailWindow(file, TAIL_READ_BYTES)
-                file.writeText(if (tail.endsWith("\n") || tail.isEmpty()) tail else "$tail\n")
-            }
-            FileOutputStream(file, true).use { fos ->
-                fos.write((clean + "\n").toByteArray(Charsets.UTF_8))
+            withLogLock(context) {
+                val file = logFile(context)
+                if (file.exists() && file.length() > MAX_LOG_BYTES) {
+                    val tail = readTailWindow(file, TAIL_READ_BYTES)
+                    file.writeText(if (tail.endsWith("
+") || tail.isEmpty()) tail else "$tail
+")
+                }
+                FileOutputStream(file, true).use { fos ->
+                    fos.write((clean + "
+").toByteArray(Charsets.UTF_8))
+                }
             }
         }
     }
 
-    @Synchronized
     fun clearLogs(context: Context) {
         runCatching {
-            val file = logFile(context)
-            if (file.exists()) file.writeText("")
+            withLogLock(context) {
+                val file = logFile(context)
+                if (file.exists()) file.writeText("")
+            }
         }
     }
 
@@ -109,12 +126,14 @@ object VpnStateBridge {
         val file = logFile(context)
         if (!file.exists()) return emptyList()
         return runCatching {
-            readTailWindow(file, TAIL_READ_BYTES)
-                .lineSequence()
-                .filter { it.isNotBlank() }
-                .toList()
-                .takeLast(maxLines)
-                .map(::sanitizeLog)
+            withLogLock(context) {
+                readTailWindow(file, TAIL_READ_BYTES)
+                    .lineSequence()
+                    .filter { it.isNotBlank() }
+                    .toList()
+                    .takeLast(maxLines)
+                    .map(::sanitizeLog)
+            }
         }.getOrDefault(emptyList())
     }
 }
