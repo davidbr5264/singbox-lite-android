@@ -15,6 +15,10 @@ android {
         versionName = "1.0.0"
     }
 
+    androidResources {
+        localeFilters += listOf("en")
+    }
+
     splits {
         abi {
             isEnable = true
