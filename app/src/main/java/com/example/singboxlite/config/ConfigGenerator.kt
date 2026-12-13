@@ -561,6 +561,7 @@ object ConfigGenerator {
         return JSONObject().apply {
             put("enabled", true)
             put("server_name", sni)
+            put("min_version", "1.2")
             put("insecure", insecure)
 
             if (!alpnRaw.isNullOrBlank()) {
