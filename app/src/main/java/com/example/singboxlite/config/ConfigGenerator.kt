@@ -129,6 +129,33 @@ object ConfigGenerator {
                 put("tls", JSONObject().apply {
                     put("enabled", true)
                     put("server_name", "cloudflare-dns.com")
+                    put("min_version", "1.2")
+                })
+            })
+            put(JSONObject().apply {
+                put("tag", "remote_dns_fallback")
+                put("type", "https")
+                put("server", "9.9.9.9")
+                put("server_port", 443)
+                put("path", "/dns-query")
+                put("detour", "proxy")
+                put("tls", JSONObject().apply {
+                    put("enabled", true)
+                    put("server_name", "dns.quad9.net")
+                    put("min_version", "1.2")
+                })
+            })
+            put(JSONObject().apply {
+                put("tag", "bootstrap_dns")
+                put("type", "https")
+                put("server", "1.1.1.1")
+                put("server_port", 443)
+                put("path", "/dns-query")
+                put("detour", "direct")
+                put("tls", JSONObject().apply {
+                    put("enabled", true)
+                    put("server_name", "cloudflare-dns.com")
+                    put("min_version", "1.2")
                 })
             })
             put(JSONObject().apply {
@@ -148,17 +175,20 @@ object ConfigGenerator {
                     put("AAAA")
                 })
             })
+            if (proxyDomains.isNotEmpty()) {
+                put(JSONObject().apply {
+                    put("server", "bootstrap_dns")
+                    put("domain", JSONArray().apply {
+                        proxyDomains.forEach { put(it) }
+                    })
+                })
+            }
             put(JSONObject().apply {
                 put("server", "local_dns")
                 put("domain_suffix", JSONArray().apply {
                     put(".lan")
                     put(".local")
                 })
-                if (proxyDomains.isNotEmpty()) {
-                    put("domain", JSONArray().apply {
-                        proxyDomains.forEach { put(it) }
-                    })
-                }
             })
         })
 
@@ -167,7 +197,7 @@ object ConfigGenerator {
 
     private fun buildRouteSection(): JSONObject = JSONObject().apply {
         put("default_domain_resolver", JSONObject().apply {
-            put("server", "local_dns")
+            put("server", "bootstrap_dns")
         })
         put("auto_detect_interface", true)
 
