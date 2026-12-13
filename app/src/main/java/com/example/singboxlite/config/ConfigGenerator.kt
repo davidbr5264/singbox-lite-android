@@ -58,7 +58,7 @@ object ConfigGenerator {
                     })
                     put("mtu", 1400)
                     put("auto_route", true)
-                    put("udp_timeout", "1m")
+                    put("udp_timeout", "45s")
                 })
             })
 
