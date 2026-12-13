@@ -133,19 +133,6 @@ object ConfigGenerator {
                 })
             })
             put(JSONObject().apply {
-                put("tag", "remote_dns_fallback")
-                put("type", "https")
-                put("server", "9.9.9.9")
-                put("server_port", 443)
-                put("path", "/dns-query")
-                put("detour", "proxy")
-                put("tls", JSONObject().apply {
-                    put("enabled", true)
-                    put("server_name", "dns.quad9.net")
-                    put("min_version", "1.2")
-                })
-            })
-            put(JSONObject().apply {
                 put("tag", "bootstrap_dns")
                 put("type", "https")
                 put("server", "1.1.1.1")
@@ -184,6 +171,7 @@ object ConfigGenerator {
             })
             if (proxyDomains.isNotEmpty()) {
                 put(JSONObject().apply {
+                    put("action", "route")
                     put("server", "bootstrap_dns")
                     put("domain", JSONArray().apply {
                         proxyDomains.forEach { put(it) }
@@ -191,6 +179,7 @@ object ConfigGenerator {
                 })
             }
             put(JSONObject().apply {
+                put("action", "route")
                 put("server", "local_dns")
                 put("domain_suffix", JSONArray().apply {
                     put(".lan")
@@ -289,7 +278,7 @@ object ConfigGenerator {
 
     private fun JSONObject.applyDialOptions(isDomain: Boolean, isTcpBased: Boolean) {
         put("connect_timeout", "5s")
-        if (isDomain) put("domain_resolver", "local_dns")
+        if (isDomain) put("domain_resolver", "bootstrap_dns")
         if (isTcpBased) {
             put("tcp_keep_alive", "5m")
             put("tcp_keep_alive_interval", "75s")
