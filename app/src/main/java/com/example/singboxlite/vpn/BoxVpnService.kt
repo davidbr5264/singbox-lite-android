@@ -489,8 +489,13 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         override fun raw(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
         override fun lookup(ctx: ExchangeContext, network: String, domain: String) {
+            val underlying = activeUnderlyingNetwork
+            if (underlying == null) {
+                ctx.errorCode(3)
+                return
+            }
             try {
-                val addresses = activeUnderlyingNetwork?.getAllByName(domain) ?: InetAddress.getAllByName(domain)
+                val addresses = underlying.getAllByName(domain)
                 ctx.success(addresses.mapNotNull { it.hostAddress }.joinToString("\n"))
             } catch (_: Exception) {
                 ctx.errorCode(3)
@@ -498,14 +503,15 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
 
         override fun exchange(ctx: ExchangeContext, message: ByteArray) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val underlying = activeUnderlyingNetwork
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || underlying == null) {
                 ctx.errorCode(3)
                 return
             }
             val signal = CancellationSignal()
             ctx.onCancel { signal.cancel() }
             DnsResolver.getInstance().rawQuery(
-                activeUnderlyingNetwork,
+                underlying,
                 message,
                 DnsResolver.FLAG_EMPTY,
                 dnsExecutor,
