@@ -24,10 +24,18 @@ object VpnStateBridge {
     private val uuidRegex = Regex(
         "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
     )
+    private val secretParamRegex = Regex(
+        "(?i)\\b(pbk|sid|password|obfs-password|token|secret)=[^&\\s\"']+"
+    )
+    private val authHeaderRegex = Regex(
+        "(?i)(authorization:\\s*)[^\\r\\n]+"
+    )
 
     fun sanitizeLog(raw: String): String =
         raw.replace(secretUriRegex, "[REDACTED_URI]")
             .replace(uuidRegex, "[REDACTED_UUID]")
+            .replace(secretParamRegex, "$1=[REDACTED]")
+            .replace(authHeaderRegex, "$1[REDACTED]")
 
     fun logFile(context: Context): File = File(context.filesDir, LOG_FILE_NAME)
 
