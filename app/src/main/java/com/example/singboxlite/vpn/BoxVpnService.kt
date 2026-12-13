@@ -541,12 +541,19 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             val sysIf = runCatching { NetworkInterface.getByName(ifName) }.getOrNull() ?: return@mapNotNull null
             if (!sysIf.isUp || sysIf.isLoopback) return@mapNotNull null
 
-            val cidrList = lp.linkAddresses.mapNotNull { linkAddr ->
-                val hostAddr = linkAddr.address?.hostAddress?.substringBefore('%') ?: return@mapNotNull null
-                "$hostAddr/${linkAddr.prefixLength}"
-            }.ifEmpty { return@mapNotNull null }
+            val linkAddrs = lp.linkAddresses
+            val cidrList = ArrayList<String>(linkAddrs.size)
+            for (linkAddr in linkAddrs) {
+                val hostAddr = linkAddr.address?.hostAddress?.substringBefore('%') ?: continue
+                cidrList.add("$hostAddr/${linkAddr.prefixLength}")
+            }
+            if (cidrList.isEmpty()) return@mapNotNull null
 
-            val dnsList = lp.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') }
+            val rawDns = lp.dnsServers
+            val dnsList = ArrayList<String>(rawDns.size)
+            for (dns in rawDns) {
+                dns.hostAddress?.substringBefore('%')?.let(dnsList::add)
+            }
             val flags = 1 or (if (sysIf.supportsMulticast()) 16 else 0) or (if (sysIf.isPointToPoint) 8 else 2)
 
             io.nekohasekai.libbox.NetworkInterface().apply {
