@@ -51,7 +51,8 @@ jobs:
           gomobile init
           git clone --depth 1 https://github.com/SagerNet/sing-box.git /tmp/sing-box
           cd /tmp/sing-box
-          VERSION=$(go run ./cmd/internal/read_tag || echo "1.15.0")
+          VERSION=$(go run ./cmd/internal/read_tag 2>/dev/null || echo "1.15.0")
+          go get github.com/sagernet/gomobile/bind
           mkdir -p ${{ github.workspace }}/app/libs
           gomobile bind -v \
             -androidapi 26 \
