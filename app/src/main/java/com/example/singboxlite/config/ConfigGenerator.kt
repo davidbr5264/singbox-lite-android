@@ -220,7 +220,8 @@ object ConfigGenerator {
                 put("ip_version", 6)
                 put("action", "reject")
             })
-            // 3. Reject UDP QUIC (443 -> forces HTTP/2 TCP), mDNS (5353), and IPv4 multicast
+            // 3. Reject UDP QUIC (443 -> forces HTTP/2 TCP), local discovery (mDNS/LLMNR/NetBIOS/SSDP),
+            //    WebRTC STUN/TURN leak ports, link-local, CGNAT, multicast, and broadcast ranges
             put(JSONObject().apply {
                 put("type", "logical")
                 put("mode", "or")
@@ -229,11 +230,29 @@ object ConfigGenerator {
                         put("network", JSONArray().apply { put("udp") })
                         put("port", JSONArray().apply {
                             put(443)
+                            put(1900)
                             put(5353)
                         })
                     })
                     put(JSONObject().apply {
-                        put("ip_cidr", JSONArray().apply { put("224.0.0.0/3") })
+                        put("port", JSONArray().apply {
+                            put(137)
+                            put(138)
+                            put(139)
+                            put(445)
+                            put(3478)
+                            put(5349)
+                            put(5355)
+                            put(19302)
+                        })
+                    })
+                    put(JSONObject().apply {
+                        put("ip_cidr", JSONArray().apply {
+                            put("100.64.0.0/10")
+                            put("169.254.0.0/16")
+                            put("224.0.0.0/3")
+                            put("255.255.255.255/32")
+                        })
                     })
                 })
                 put("action", "reject")
@@ -254,9 +273,13 @@ object ConfigGenerator {
                 put("port", JSONArray().apply { put(853) })
                 put("action", "reject")
             })
-            // 6. Direct route for private LAN CIDRs
+            // 6. Direct route strictly for RFC1918 LAN CIDRs (prevents CGNAT & link-local bypass)
             put(JSONObject().apply {
-                put("ip_is_private", true)
+                put("ip_cidr", JSONArray().apply {
+                    put("10.0.0.0/8")
+                    put("172.16.0.0/12")
+                    put("192.168.0.0/16")
+                })
                 put("outbound", "direct")
             })
         })
