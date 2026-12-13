@@ -168,6 +168,13 @@ object ConfigGenerator {
         put("rules", JSONArray().apply {
             put(JSONObject().apply {
                 put("action", "predefined")
+                put("rcode", "NXDOMAIN")
+                put("domain_suffix", JSONArray().apply {
+                    put(".onion")
+                })
+            })
+            put(JSONObject().apply {
+                put("action", "predefined")
                 put("rcode", "NOERROR")
                 put("query_type", JSONArray().apply {
                     put("SVCB")
