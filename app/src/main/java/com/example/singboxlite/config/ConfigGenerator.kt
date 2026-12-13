@@ -54,9 +54,9 @@ object ConfigGenerator {
                     put("tag", "tun")
                     put("address", JSONArray().apply {
                         put("172.18.0.1/30")
-                        put("fdfe:dcba:9876::1/126")
                     })
                     put("mtu", 1400)
+                    put("stack", "system")
                     put("auto_route", true)
                     put("udp_timeout", "45s")
                 })
@@ -148,7 +148,6 @@ object ConfigGenerator {
             put(JSONObject().apply {
                 put("tag", "local_dns")
                 put("type", "local")
-                put("prefer_go", true)
             })
         })
 
@@ -212,12 +211,23 @@ object ConfigGenerator {
                 put("action", "reject")
                 put("method", "drop")
             })
-            // 2. Reject IPv6 traffic early (prevents IPv6 leaks & IPv6 multicast noise)
+            // 2. Sniff protocols & hijack plain DNS to sing-box DNS engine before any IPv6/UDP reject rules
+            put(JSONObject().apply { put("action", "sniff") })
+            put(JSONObject().apply {
+                put("type", "logical")
+                put("mode", "or")
+                put("rules", JSONArray().apply {
+                    put(JSONObject().apply { put("port", JSONArray().apply { put(53) }) })
+                    put(JSONObject().apply { put("protocol", JSONArray().apply { put("dns") }) })
+                })
+                put("action", "hijack-dns")
+            })
+            // 3. Reject IPv6 traffic (prevents IPv6 leaks & IPv6 multicast noise)
             put(JSONObject().apply {
                 put("ip_version", 6)
                 put("action", "reject")
             })
-            // 3. Reject UDP QUIC (443 -> forces HTTP/2 TCP), local discovery (mDNS/LLMNR/NetBIOS/SSDP),
+            // 4. Reject UDP QUIC (443 -> forces HTTP/2 TCP), local discovery (mDNS/LLMNR/NetBIOS/SSDP),
             //    WebRTC STUN/TURN leak ports, link-local, CGNAT, multicast, and broadcast ranges
             put(JSONObject().apply {
                 put("type", "logical")
@@ -253,17 +263,6 @@ object ConfigGenerator {
                     })
                 })
                 put("action", "reject")
-            })
-            // 4. Sniff protocols & hijack plain DNS to sing-box DNS engine
-            put(JSONObject().apply { put("action", "sniff") })
-            put(JSONObject().apply {
-                put("type", "logical")
-                put("mode", "or")
-                put("rules", JSONArray().apply {
-                    put(JSONObject().apply { put("port", JSONArray().apply { put(53) }) })
-                    put(JSONObject().apply { put("protocol", JSONArray().apply { put("dns") }) })
-                })
-                put("action", "hijack-dns")
             })
             // 5. Reject external DNS-over-TLS (port 853) to prevent unproxied DNS leaks
             put(JSONObject().apply {

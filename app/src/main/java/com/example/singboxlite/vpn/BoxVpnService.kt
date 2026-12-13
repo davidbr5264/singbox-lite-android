@@ -560,21 +560,25 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
             val signal = CancellationSignal()
             ctx.onCancel { signal.cancel() }
-            DnsResolver.getInstance().rawQuery(
-                underlying,
-                message,
-                DnsResolver.FLAG_EMPTY,
-                dnsExecutor,
-                signal,
-                object : DnsResolver.Callback<ByteArray> {
-                    override fun onAnswer(answer: ByteArray, rcode: Int) {
-                        if (rcode == 0) ctx.rawSuccess(answer) else ctx.errorCode(rcode)
+            runCatching {
+                DnsResolver.getInstance().rawQuery(
+                    underlying,
+                    message,
+                    DnsResolver.FLAG_EMPTY,
+                    dnsExecutor,
+                    signal,
+                    object : DnsResolver.Callback<ByteArray> {
+                        override fun onAnswer(answer: ByteArray, rcode: Int) {
+                            if (rcode == 0) ctx.rawSuccess(answer) else ctx.errorCode(rcode)
+                        }
+                        override fun onError(error: DnsResolver.DnsException) {
+                            ctx.errorCode(3)
+                        }
                     }
-                    override fun onError(error: DnsResolver.DnsException) {
-                        ctx.errorCode(3)
-                    }
-                }
-            )
+                )
+            }.onFailure {
+                ctx.errorCode(3)
+            }
         }
     }
 
