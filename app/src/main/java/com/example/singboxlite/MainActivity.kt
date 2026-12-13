@@ -729,8 +729,7 @@ class MainActivity : Activity() {
         if (stamp == lastLogStamp) return
         lastLogStamp = stamp
         val lines = VpnStateBridge.readRecentLogs(this)
-        logsView.text = if (lines.isEmpty()) "No warnings or errors logged." else lines.joinToString("
-")
+        logsView.text = if (lines.isEmpty()) "No warnings or errors logged." else lines.joinToString("\n")
     }
 
     private fun requestQuickSettingsTile() {
@@ -878,8 +877,7 @@ class MainActivity : Activity() {
 
             for (app in currentFiltered.take(150)) {
                 val cb = CheckBox(this).apply {
-                    text = "${app.label}
-${app.packageName}"
+                    text = "${app.label}\n${app.packageName}"
                     textSize = 12.5f
                     setTextColor(TEXT_PRIMARY)
                     isChecked = draftSelected.contains(app.packageName)

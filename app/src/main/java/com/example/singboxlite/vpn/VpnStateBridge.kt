@@ -19,17 +19,17 @@ object VpnStateBridge {
     private const val TAIL_READ_BYTES = 6 * 1024L
 
     private val secretUriRegex = Regex(
-        "(vless|hy2|hysteria2|tuic|trojan|ss|anytls)://[^\s"']+",
+        """(vless|hy2|hysteria2|tuic|trojan|ss|anytls)://[^\s"']+""",
         RegexOption.IGNORE_CASE
     )
     private val uuidRegex = Regex(
-        "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        """[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"""
     )
     private val secretParamRegex = Regex(
-        "(?i)\b(pbk|sid|password|obfs-password|token|secret)=[^&\s"']+"
+        """(?i)\b(pbk|sid|password|obfs-password|token|secret)=[^&\s"']+"""
     )
     private val authHeaderRegex = Regex(
-        "(?i)(authorization:\s*)[^\r\n]+"
+        """(?i)(authorization:\s*)[^\r\n]+"""
     )
 
     fun sanitizeLog(raw: String): String =
@@ -89,8 +89,7 @@ object VpnStateBridge {
             raf.readFully(buf)
         }
         val text = String(buf, Charsets.UTF_8)
-        return if (start > 0L) text.substringAfter('
-', text) else text
+        return if (start > 0L) text.substringAfter('\n', text) else text
     }
 
     fun appendSanitizedLog(context: Context, rawLine: String) {
@@ -101,13 +100,10 @@ object VpnStateBridge {
                 val file = logFile(context)
                 if (file.exists() && file.length() > MAX_LOG_BYTES) {
                     val tail = readTailWindow(file, TAIL_READ_BYTES)
-                    file.writeText(if (tail.endsWith("
-") || tail.isEmpty()) tail else "$tail
-")
+                    file.writeText(if (tail.endsWith("\n") || tail.isEmpty()) tail else "$tail\n")
                 }
                 FileOutputStream(file, true).use { fos ->
-                    fos.write((clean + "
-").toByteArray(Charsets.UTF_8))
+                    fos.write((clean + "\n").toByteArray(Charsets.UTF_8))
                 }
             }
         }
