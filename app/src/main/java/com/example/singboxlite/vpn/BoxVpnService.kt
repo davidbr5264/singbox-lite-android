@@ -650,8 +650,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
     override fun cancelNotification(identifier: String, typeID: Int) {}
     override fun checkPlatformShell() {}
-    override fun usePlatformAutoRedirect(): Boolean = false
-    override fun createAutoRedirect(options: ByteArray?, handler: AutoRedirectHandler?): AutoRedirectSession? = null
     override fun usePlatformBridge(): Boolean = false
     override fun createBridge(options: BridgeOptions?): BridgeSession? = null
     override fun usePlatformShell(): Boolean = false
