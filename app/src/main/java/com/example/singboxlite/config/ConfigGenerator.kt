@@ -138,7 +138,6 @@ object ConfigGenerator {
                 put("server", "1.1.1.1")
                 put("server_port", 443)
                 put("path", "/dns-query")
-                put("detour", "direct")
                 put("tls", JSONObject().apply {
                     put("enabled", true)
                     put("server_name", "cloudflare-dns.com")
