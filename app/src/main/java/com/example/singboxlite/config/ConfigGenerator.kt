@@ -56,7 +56,6 @@ object ConfigGenerator {
                         put("172.18.0.1/30")
                     })
                     put("mtu", 1400)
-                    put("stack", "system")
                     put("auto_route", true)
                     put("udp_timeout", "45s")
                 })
@@ -152,6 +151,15 @@ object ConfigGenerator {
         })
 
         put("rules", JSONArray().apply {
+            if (proxyDomains.isNotEmpty()) {
+                put(JSONObject().apply {
+                    put("action", "route")
+                    put("server", "local_dns")
+                    put("domain", JSONArray().apply {
+                        proxyDomains.forEach { put(it) }
+                    })
+                })
+            }
             put(JSONObject().apply {
                 put("action", "predefined")
                 put("rcode", "NXDOMAIN")
@@ -168,15 +176,6 @@ object ConfigGenerator {
                     put("AAAA")
                 })
             })
-            if (proxyDomains.isNotEmpty()) {
-                put(JSONObject().apply {
-                    put("action", "route")
-                    put("server", "local_dns")
-                    put("domain", JSONArray().apply {
-                        proxyDomains.forEach { put(it) }
-                    })
-                })
-            }
             put(JSONObject().apply {
                 put("action", "route")
                 put("server", "local_dns")
@@ -377,7 +376,7 @@ object ConfigGenerator {
             "hy2", "hysteria2" -> parseHysteria2(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
             "tuic" -> parseTuic(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
             "trojan" -> parseTrojan(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
-            "ss" -> parseShadowsocks(tag, host, port, userInfo, isDomain, strictTlsVerify)
+            "ss" -> parseShadowsocks(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
             "anytls" -> parseAnyTls(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
             else -> null
         } ?: return null
@@ -451,7 +450,7 @@ object ConfigGenerator {
                     put("password", getParam(uri, "obfs-password").orEmpty())
                 })
             }
-            put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
+            put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify, isQuic = true))
         }
     }
 
@@ -478,7 +477,7 @@ object ConfigGenerator {
             put("udp_relay_mode", getParam(uri, "udp_relay_mode")?.takeIf { it.isNotBlank() } ?: "native")
             put("heartbeat", "10s")
             applyDialOptions(isDomain = isDomain)
-            put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
+            put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify, isQuic = true))
         }
     }
 
@@ -531,6 +530,7 @@ object ConfigGenerator {
     )
 
     private fun parseShadowsocks(
+        uri: Uri,
         tag: String,
         host: String,
         port: Int,
@@ -554,6 +554,19 @@ object ConfigGenerator {
             put("server_port", port)
             put("method", method)
             put("password", parts.getOrElse(1) { "" })
+            val pluginRaw = getParam(uri, "plugin")?.trim().orEmpty()
+            if (pluginRaw.isNotEmpty()) {
+                val pluginParts = pluginRaw.split(";", limit = 2)
+                val pluginName = pluginParts[0].trim().let {
+                    if (it == "simple-obfs") "obfs-local" else it
+                }
+                if (pluginName == "obfs-local" || pluginName == "v2ray-plugin") {
+                    put("plugin", pluginName)
+                    pluginParts.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { opts ->
+                        put("plugin_opts", opts)
+                    }
+                }
+            }
             applyDialOptions(isDomain = isDomain)
         }
     }
@@ -562,7 +575,8 @@ object ConfigGenerator {
         uri: Uri,
         defaultServerName: String,
         isReality: Boolean,
-        strictTlsVerify: Boolean
+        strictTlsVerify: Boolean,
+        isQuic: Boolean = false
     ): JSONObject {
         val sni = getParam(uri, "sni")?.takeIf { it.isNotBlank() } ?: defaultServerName
         val fp = getParam(uri, "fp")?.takeIf { it.isNotBlank() } ?: "chrome"
@@ -573,7 +587,9 @@ object ConfigGenerator {
         return JSONObject().apply {
             put("enabled", true)
             put("server_name", sni)
-            put("min_version", "1.2")
+            if (!isQuic) {
+                put("min_version", "1.2")
+            }
             put("insecure", insecure)
 
             if (!alpnRaw.isNullOrBlank()) {
@@ -583,10 +599,12 @@ object ConfigGenerator {
                 }
             }
 
-            put("utls", JSONObject().apply {
-                put("enabled", true)
-                put("fingerprint", fp)
-            })
+            if (!isQuic) {
+                put("utls", JSONObject().apply {
+                    put("enabled", true)
+                    put("fingerprint", fp)
+                })
+            }
 
             if (isReality) {
                 put("reality", JSONObject().apply {
