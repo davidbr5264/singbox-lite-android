@@ -22,9 +22,35 @@ private data class ParsedNode(
 object ConfigGenerator {
 
     private val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+    private val uuidRegex = Regex("""^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$""")
+    private val realityKeyRegex = Regex("""^[A-Za-z0-9_-]{43}$""")
+    private val shortIdRegex = Regex("""^([0-9a-fA-F]{2}){0,8}$""")
+    // Split on commas only when another share link follows: query values such as alpn=h2,http/1.1 contain commas.
+    private val linkSeparatorRegex = Regex(""",(?=\s*[A-Za-z][A-Za-z0-9+.-]*://)""")
+
+    // Values accepted by sing-box 1.14; anything else aborts the whole config at startup.
+    private val utlsFingerprints = setOf(
+        "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"
+    )
+    private val shadowsocks2022KeyLengths = mapOf(
+        "2022-blake3-aes-128-gcm" to 16,
+        "2022-blake3-aes-256-gcm" to 32,
+        "2022-blake3-chacha20-poly1305" to 32
+    )
+    private val strongShadowsocksMethods = shadowsocks2022KeyLengths.keys + setOf(
+        "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305"
+    )
+    private val weakShadowsocksMethods = setOf(
+        "none", "rc4-md5", "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
+        "aes-128-cfb", "aes-192-cfb", "aes-256-cfb", "chacha20-ietf", "xchacha20"
+    )
 
     fun extractNodeSummaries(rawInput: String): List<NodeSummary> =
         parseAllNodes(rawInput, strictTlsVerify = true).map { it.summary }
+
+    /** Links that are malformed or use features sing-box does not support, and are therefore left out. */
+    fun countSkippedLinks(rawInput: String, strictTlsVerify: Boolean): Int =
+        decodeInputLines(rawInput).size - parseAllNodes(rawInput, strictTlsVerify).size
 
     fun buildConfigFromInput(
         rawInput: String,
@@ -39,8 +65,8 @@ object ConfigGenerator {
 
         val proxyDomains = parsedNodes.mapNotNullTo(linkedSetOf()) { it.domainHost }
         val rootConfig = JSONObject().apply {
-            // Omit log.output so libbox routes all sing-box core logs through
-            // PlatformInterface.writeDebugMessage() for redaction & safe rotation.
+            // No log.output: core logs reach CommandServerHandler.writeDebugMessage(),
+            // which libbox only calls when SetupOptions.debug is true (see BoxVpnService).
             put("log", JSONObject().apply {
                 put("level", "info")
                 put("timestamp", true)
@@ -313,7 +339,7 @@ object ConfigGenerator {
         }
 
         return expanded.lines()
-            .flatMap { it.split(",") }
+            .flatMap { it.split(linkSeparatorRegex) }
             .map { it.trim() }
             .filter { it.contains("://") }
     }
@@ -365,8 +391,9 @@ object ConfigGenerator {
             else -> return null
         }
 
-        val userInfo = Uri.decode(uri.userInfo.orEmpty())
-        val displayName = uri.fragment?.takeIf { it.isNotBlank() }?.let(Uri::decode) ?: "$scheme-$index"
+        // Decode exactly once: userInfo and fragment are already decoded, so decoding them again corrupts '%'.
+        val userInfo = Uri.decode(uri.encodedUserInfo.orEmpty())
+        val displayName = uri.fragment?.takeIf { it.isNotBlank() } ?: "$scheme-$index"
         val tag = "$displayName (#$index)"
         val domainHost = host.takeIf { !isIpLiteral(it) }
         val isDomain = domainHost != null
@@ -402,10 +429,15 @@ object ConfigGenerator {
         uuid: String,
         isDomain: Boolean,
         strictTlsVerify: Boolean
-    ): JSONObject {
+    ): JSONObject? {
         val security = getParam(uri, "security")?.lowercase() ?: "none"
         val flow = getParam(uri, "flow").orEmpty().removeSuffix("-udp443")
-        val type = getParam(uri, "type") ?: "tcp"
+        val type = transportType(uri) ?: return null
+        val encryption = getParam(uri, "encryption").orEmpty()
+        if (!uuidRegex.matches(uuid)) return null
+        if (encryption.isNotEmpty() && encryption != "none") return null
+        if (flow.isNotEmpty() && flow != "xtls-rprx-vision") return null
+        if (security == "reality" && !hasValidRealityParams(uri)) return null
         val hasTls = security == "tls" || security == "reality"
 
         return JSONObject().apply {
@@ -416,7 +448,7 @@ object ConfigGenerator {
             put("uuid", uuid)
             put("packet_encoding", "xudp")
             applyDialOptions(isDomain = isDomain)
-            if (flow == "xtls-rprx-vision" && type.equals("tcp", ignoreCase = true) && hasTls) {
+            if (flow.isNotEmpty() && type == "tcp" && hasTls) {
                 put("flow", flow)
             }
             if (hasTls) {
@@ -434,8 +466,11 @@ object ConfigGenerator {
         password: String,
         isDomain: Boolean,
         strictTlsVerify: Boolean
-    ): JSONObject {
-        val obfs = getParam(uri, "obfs")?.takeIf { it.isNotBlank() && !it.equals("none", ignoreCase = true) }
+    ): JSONObject? {
+        val obfs = getParam(uri, "obfs")?.lowercase()?.takeIf { it.isNotBlank() && it != "none" }
+        if (obfs != null && (obfs !in setOf("salamander", "gecko") || getParam(uri, "obfs-password").isNullOrEmpty())) {
+            return null
+        }
 
         return JSONObject().apply {
             put("type", "hysteria2")
@@ -462,9 +497,14 @@ object ConfigGenerator {
         userInfo: String,
         isDomain: Boolean,
         strictTlsVerify: Boolean
-    ): JSONObject {
+    ): JSONObject? {
         val parts = userInfo.split(":", limit = 2)
         val password = parts.getOrElse(1) { "" }
+        if (!uuidRegex.matches(parts[0])) return null
+        val congestion = getParam(uri, "congestion_control")
+            ?.takeIf { it in setOf("cubic", "new_reno", "bbr") } ?: "bbr"
+        val udpRelayMode = getParam(uri, "udp_relay_mode")
+            ?.takeIf { it == "native" || it == "quic" } ?: "native"
 
         return JSONObject().apply {
             put("type", "tuic")
@@ -473,8 +513,8 @@ object ConfigGenerator {
             put("server_port", port)
             put("uuid", parts.getOrElse(0) { "" })
             if (password.isNotEmpty()) put("password", password)
-            put("congestion_control", getParam(uri, "congestion_control") ?: "bbr")
-            put("udp_relay_mode", getParam(uri, "udp_relay_mode")?.takeIf { it.isNotBlank() } ?: "native")
+            put("congestion_control", congestion)
+            put("udp_relay_mode", udpRelayMode)
             put("heartbeat", "10s")
             applyDialOptions(isDomain = isDomain)
             put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify, isQuic = true))
@@ -489,9 +529,10 @@ object ConfigGenerator {
         password: String,
         isDomain: Boolean,
         strictTlsVerify: Boolean
-    ): JSONObject {
+    ): JSONObject? {
         val security = getParam(uri, "security")?.lowercase() ?: "tls"
-        val type = getParam(uri, "type") ?: "tcp"
+        val type = transportType(uri) ?: return null
+        if (security == "reality" && !hasValidRealityParams(uri)) return null
         return JSONObject().apply {
             put("type", "trojan")
             put("tag", tag)
@@ -514,20 +555,19 @@ object ConfigGenerator {
         password: String,
         isDomain: Boolean,
         strictTlsVerify: Boolean
-    ): JSONObject = JSONObject().apply {
-        put("type", "anytls")
-        put("tag", tag)
-        put("server", host)
-        put("server_port", port)
-        put("password", password)
-        applyDialOptions(isDomain = isDomain)
-        put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
+    ): JSONObject? {
+        val isReality = getParam(uri, "security")?.lowercase() == "reality"
+        if (isReality && !hasValidRealityParams(uri)) return null
+        return JSONObject().apply {
+            put("type", "anytls")
+            put("tag", tag)
+            put("server", host)
+            put("server_port", port)
+            put("password", password)
+            applyDialOptions(isDomain = isDomain)
+            put("tls", buildTlsBlock(uri, host, isReality = isReality, strictTlsVerify = strictTlsVerify))
+        }
     }
-
-    private val weakShadowsocksMethods = setOf(
-        "none", "plain", "rc4", "rc4-md5", "des-cfb", "bf-cfb",
-        "aes-128-ctr", "aes-192-ctr", "aes-256-ctr"
-    )
 
     private fun parseShadowsocks(
         uri: Uri,
@@ -545,7 +585,19 @@ object ConfigGenerator {
         }
         val parts = decoded.split(":", limit = 2)
         val method = parts.getOrElse(0) { "aes-256-gcm" }.trim().lowercase()
+        val password = parts.getOrElse(1) { "" }
+        if (method !in strongShadowsocksMethods && method !in weakShadowsocksMethods) return null
         if (strictTlsVerify && method in weakShadowsocksMethods) return null
+        shadowsocks2022KeyLengths[method]?.let { length ->
+            val keysValid = password.split(":").all { key ->
+                runCatching { Base64.decode(key, Base64.DEFAULT).size }.getOrNull() == length
+            }
+            if (!keysValid) return null
+        }
+
+        val pluginParts = getParam(uri, "plugin")?.trim().orEmpty().split(";", limit = 2)
+        val pluginName = pluginParts[0].trim().let { if (it == "simple-obfs") "obfs-local" else it }
+        if (pluginName !in setOf("", "obfs-local", "v2ray-plugin")) return null
 
         return JSONObject().apply {
             put("type", "shadowsocks")
@@ -553,19 +605,10 @@ object ConfigGenerator {
             put("server", host)
             put("server_port", port)
             put("method", method)
-            put("password", parts.getOrElse(1) { "" })
-            val pluginRaw = getParam(uri, "plugin")?.trim().orEmpty()
-            if (pluginRaw.isNotEmpty()) {
-                val pluginParts = pluginRaw.split(";", limit = 2)
-                val pluginName = pluginParts[0].trim().let {
-                    if (it == "simple-obfs") "obfs-local" else it
-                }
-                if (pluginName == "obfs-local" || pluginName == "v2ray-plugin") {
-                    put("plugin", pluginName)
-                    pluginParts.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { opts ->
-                        put("plugin_opts", opts)
-                    }
-                }
+            put("password", password)
+            if (pluginName.isNotEmpty()) {
+                put("plugin", pluginName)
+                pluginParts.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { put("plugin_opts", it) }
             }
             applyDialOptions(isDomain = isDomain)
         }
@@ -579,9 +622,10 @@ object ConfigGenerator {
         isQuic: Boolean = false
     ): JSONObject {
         val sni = getParam(uri, "sni")?.takeIf { it.isNotBlank() } ?: defaultServerName
-        val fp = getParam(uri, "fp")?.takeIf { it.isNotBlank() } ?: "chrome"
+        val fp = getParam(uri, "fp")?.lowercase()?.takeIf { it in utlsFingerprints } ?: "chrome"
         val alpnRaw = getParam(uri, "alpn")
-        val linkRequestsInsecure = getParam(uri, "insecure") == "1" || getParam(uri, "allowInsecure") == "1"
+        val linkRequestsInsecure = listOf("insecure", "allowInsecure", "allow_insecure")
+            .any { getParam(uri, it) == "1" || getParam(uri, it).equals("true", ignoreCase = true) }
         val insecure = !isReality && !strictTlsVerify && linkRequestsInsecure
 
         return JSONObject().apply {
@@ -616,14 +660,36 @@ object ConfigGenerator {
         }
     }
 
-    private fun buildTransportBlock(uri: Uri, type: String): JSONObject? = when (type.lowercase()) {
+    private fun hasValidRealityParams(uri: Uri): Boolean =
+        realityKeyRegex.matches(getParam(uri, "pbk").orEmpty()) &&
+            shortIdRegex.matches(getParam(uri, "sid").orEmpty())
+
+    /** Normalised transport name, or null when sing-box cannot speak it (xhttp, kcp, header obfuscation, ...). */
+    private fun transportType(uri: Uri): String? {
+        val type = getParam(uri, "type")?.lowercase()?.takeIf { it.isNotBlank() } ?: "tcp"
+        return when (type) {
+            // "raw" is Xray's newer name for plain TCP.
+            "tcp", "raw" -> "tcp".takeIf { getParam(uri, "headerType").orEmpty() in setOf("", "none") }
+            "ws", "grpc", "http", "h2", "httpupgrade" -> type
+            else -> null
+        }
+    }
+
+    private fun buildTransportBlock(uri: Uri, type: String): JSONObject? = when (type) {
         "ws" -> JSONObject().apply {
             put("type", "ws")
-            put("path", getParam(uri, "path") ?: "/")
+            // Xray links often carry early data as "/path?ed=2048"; sing-box wants it as separate fields.
+            var path = getParam(uri, "path") ?: "/"
+            var earlyData = getParam(uri, "ed")?.toIntOrNull()
+            Regex("""\?ed=(\d+)$""").find(path)?.let {
+                earlyData = it.groupValues[1].toIntOrNull()
+                path = path.substring(0, it.range.first)
+            }
+            put("path", path)
             getParam(uri, "host")?.takeIf { it.isNotBlank() }?.let { hostHeader ->
                 put("headers", JSONObject().apply { put("Host", hostHeader) })
             }
-            getParam(uri, "ed")?.toIntOrNull()?.takeIf { it > 0 }?.let { ed ->
+            earlyData?.takeIf { it > 0 }?.let { ed ->
                 put("max_early_data", ed)
                 put("early_data_header_name", getParam(uri, "eh") ?: "Sec-WebSocket-Protocol")
             }

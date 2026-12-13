@@ -29,9 +29,13 @@ import com.example.singboxlite.config.PerAppPrefs
 import com.example.singboxlite.config.SecureStorage
 import io.nekohasekai.libbox.*
 import java.io.File
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -52,6 +56,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         const val EXTRA_PER_APP_PACKAGES = "EXTRA_PER_APP_PACKAGES"
         private const val CHANNEL_ID = "singbox_vpn_channel"
         private const val NOTIFICATION_ID = 1
+        private const val DNS_TIMEOUT_SECONDS = 10L
+        private const val RCODE_SERVFAIL = 2
+        private val ansiRegex = Regex("\u001B\\[[0-9;]*m")
+        private val importantLevels = listOf("WARN", "ERROR", "FATAL", "PANIC")
 
         fun startIntent(
             context: Context,
@@ -159,6 +167,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             selectedNodeTag = selectedNode,
             cacheDbPath = File(filesDir, "cache.db").absolutePath
         )
+        val skipped = ConfigGenerator.countSkippedLinks(rawLinks, strictTls)
+        if (skipped > 0) appendLog("WARN: Skipped $skipped invalid or unsupported link(s).")
         return json to selectedNode
     }
 
@@ -169,6 +179,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 val gen = sessionGeneration.incrementAndGet()
                 pendingPerAppMode = intent?.getStringExtra(EXTRA_PER_APP_MODE)?.let(PerAppMode::fromName)
                 pendingPerAppPackages = intent?.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
+                VpnStateBridge.clearLogs(this)
 
                 val (configJson, selectedNode) = runCatching { buildConfigForIntent(intent) }
                     .getOrElse {
@@ -193,15 +204,22 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     coreExecutor.execute {
                         if (sessionGeneration.get() != gen || isDestroying.get()) return@execute
                         withStartupWakeLock("singbox:reload") {
+                            val (updatedJson, selectedNode) = runCatching { buildConfigForIntent(intent) }
+                                .getOrElse {
+                                    // The running service is untouched, so keep it.
+                                    appendLog("ERROR: Node switch failed: ${it.message}")
+                                    return@withStartupWakeLock
+                                }
+                            if (sessionGeneration.get() != gen) return@withStartupWakeLock
                             runCatching {
-                                val (updatedJson, selectedNode) = buildConfigForIntent(intent)
-                                if (sessionGeneration.get() != gen) return@withStartupWakeLock
                                 server.startOrReloadService(updatedJson, OverrideOptions())
                                 val activeLabel = selectedNode ?: "Auto (Fastest)"
                                 appendLog("INFO: Switched active outbound -> $activeLabel")
                                 updateNotification("Connected ($activeLabel)")
                             }.onFailure {
-                                appendLog("ERROR: Node switch failed: ${it.message}")
+                                // libbox has already closed the old instance: don't keep a dead tunnel "Connected".
+                                appendLog("FATAL: Node switch failed: ${it.message}")
+                                if (sessionGeneration.get() == gen) stopCore(asyncClose = false)
                             }
                         }
                     }
@@ -257,7 +275,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
             if (sessionGeneration.get() != gen || isDestroying.get()) return
 
-            VpnStateBridge.clearLogs(this)
             runCatching {
                 Os.setenv("GOGC", "25", true)
                 Os.setenv("GOMEMLIMIT", "24MiB", true)
@@ -270,6 +287,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     workingPath = filesDir.absolutePath
                     tempPath = cacheDir.absolutePath
                     fixAndroidStack = true
+                    // Required for core logs: without it libbox never calls writeDebugMessage().
+                    debug = true
                 }
             )
             val server = Libbox.newCommandServer(this, this)
@@ -392,7 +411,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (!hasDnsServer && hasInet4) builder.addDnsServer("172.18.0.2")
 
         val pfd = builder.establish() ?: throw IllegalStateException("Failed to establish TUN")
+        // A reload calls openTun() again; close the previous descriptor or it leaks and keeps the old TUN alive.
+        val previous = tunFd
         tunFd = pfd
+        runCatching { previous?.close() }
         return pfd.fd
     }
 
@@ -541,25 +563,33 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         override fun lookup(ctx: ExchangeContext, network: String, domain: String) {
             val underlying = activeUnderlyingNetwork
             if (underlying == null) {
-                ctx.errorCode(3)
+                ctx.errorCode(RCODE_SERVFAIL)
                 return
             }
             try {
                 val addresses = underlying.getAllByName(domain)
+                    .filter { if (network == "ip6") it is Inet6Address else it is Inet4Address }
                 ctx.success(addresses.mapNotNull { it.hostAddress }.joinToString("\n"))
+            } catch (_: UnknownHostException) {
+                ctx.errorCode(3) // NXDOMAIN
             } catch (_: Exception) {
-                ctx.errorCode(3)
+                ctx.errorCode(RCODE_SERVFAIL)
             }
         }
 
         override fun exchange(ctx: ExchangeContext, message: ByteArray) {
             val underlying = activeUnderlyingNetwork
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || underlying == null) {
-                ctx.errorCode(3)
+                ctx.errorCode(RCODE_SERVFAIL)
                 return
             }
+            // libbox reads the response as soon as exchange() returns, so block until DnsResolver answers.
+            val done = CountDownLatch(1)
             val signal = CancellationSignal()
-            ctx.onCancel { signal.cancel() }
+            ctx.onCancel {
+                signal.cancel()
+                done.countDown()
+            }
             runCatching {
                 DnsResolver.getInstance().rawQuery(
                     underlying,
@@ -570,14 +600,20 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     object : DnsResolver.Callback<ByteArray> {
                         override fun onAnswer(answer: ByteArray, rcode: Int) {
                             if (rcode == 0) ctx.rawSuccess(answer) else ctx.errorCode(rcode)
+                            done.countDown()
                         }
                         override fun onError(error: DnsResolver.DnsException) {
-                            ctx.errorCode(3)
+                            ctx.errorCode(RCODE_SERVFAIL)
+                            done.countDown()
                         }
                     }
                 )
+                if (!done.await(DNS_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                    signal.cancel()
+                    ctx.errorCode(RCODE_SERVFAIL)
+                }
             }.onFailure {
-                ctx.errorCode(3)
+                ctx.errorCode(RCODE_SERVFAIL)
             }
         }
     }
@@ -675,7 +711,11 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun setSystemProxyEnabled(isEnabled: Boolean) {}
     override fun connectSSHAgent(): Int = -1
     override fun triggerNativeCrash() {}
-    override fun writeDebugMessage(message: String) = appendLog(message)
+    // libbox sends every level here, including trace, so keep only warnings and errors.
+    override fun writeDebugMessage(message: String) {
+        val plain = message.replace(ansiRegex, "")
+        if (importantLevels.any(plain::startsWith)) appendLog(plain)
+    }
 
     private fun appendLog(line: String) = VpnStateBridge.appendSanitizedLog(this, line)
 

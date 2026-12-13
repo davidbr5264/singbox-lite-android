@@ -38,20 +38,24 @@ object SecureStorage {
     private fun stateFile(context: Context): File = File(context.filesDir, STATE_FILE_NAME)
     private fun lockFile(context: Context): File = File(context.filesDir, LOCK_FILE_NAME)
 
-    internal inline fun <T> withStateLock(context: Context, crossinline block: (JSONObject) -> T): T {
-        context.filesDir.mkdirs()
-        return RandomAccessFile(lockFile(context), "rw").use { raf ->
-            raf.channel.lock().use {
-                val file = stateFile(context)
-                val obj = if (file.exists()) {
-                    runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrElse { JSONObject() }
-                } else {
-                    migrateFromLegacyPrefs(context)
+    private val stateMutex = Any()
+
+    // The monitor serialises threads; the file lock serialises the UI and :bg processes.
+    internal inline fun <T> withStateLock(context: Context, crossinline block: (JSONObject) -> T): T =
+        synchronized(stateMutex) {
+            context.filesDir.mkdirs()
+            RandomAccessFile(lockFile(context), "rw").use { raf ->
+                raf.channel.lock().use {
+                    val file = stateFile(context)
+                    val obj = if (file.exists()) {
+                        runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrElse { JSONObject() }
+                    } else {
+                        migrateFromLegacyPrefs(context)
+                    }
+                    block(obj)
                 }
-                block(obj)
             }
         }
-    }
 
     internal inline fun updateState(context: Context, crossinline mutate: (JSONObject) -> Unit) {
         withStateLock(context) { obj ->

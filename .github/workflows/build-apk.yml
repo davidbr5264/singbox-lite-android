@@ -29,26 +29,6 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358'
 
-      - name: Resolve SagerNet gomobile revision
-        id: gomobile-rev
-        run: |
-          REV=$(git ls-remote https://github.com/sagernet/gomobile.git HEAD | awk '{print $1}')
-          echo "rev=${REV:-main}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache SagerNet gomobile binaries
-        id: cache-gomobile
-        uses: actions/cache@v4
-        with:
-          path: ~/go/bin
-          key: ${{ runner.os }}-go1.26-sagernet-gomobile-${{ steps.gomobile-rev.outputs.rev }}
-
-      - name: Install SagerNet gomobile
-        if: steps.cache-gomobile.outputs.cache-hit != 'true'
-        run: |
-          REV="${{ steps.gomobile-rev.outputs.rev }}"
-          go install -v "github.com/sagernet/gomobile/cmd/gomobile@${REV}"
-          go install -v "github.com/sagernet/gomobile/cmd/gobind@${REV}"
-
       - name: Build libbox.aar from upstream sing-box
         env:
           CGO_CFLAGS: "-Os -ffunction-sections -fdata-sections"
@@ -56,15 +36,16 @@ jobs:
         run: |
           set -euo pipefail
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
-          gomobile init
           LATEST_TAG=$(git ls-remote --tags --refs https://github.com/SagerNet/sing-box.git 'v1.14.*' | awk -F/ '{print $NF}' | grep -vE 'alpha|beta|rc' | sort -V | tail -n1 || true)
-          LATEST_TAG="${LATEST_TAG:-v1.14.8}"
+          LATEST_TAG="${LATEST_TAG:-v1.14.9}"
           echo "Building sing-box $LATEST_TAG"
           git clone --depth 1 --branch "$LATEST_TAG" https://github.com/SagerNet/sing-box.git /tmp/sing-box
           cd /tmp/sing-box
           VERSION="${LATEST_TAG#v}"
-          REV="${{ steps.gomobile-rev.outputs.rev }}"
-          go get "github.com/sagernet/gomobile/bind@${REV}"
+          # Install the gomobile/gobind versions this sing-box release is built with, not their HEAD.
+          make lib_install
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          gomobile init
           mkdir -p "${{ github.workspace }}/app/libs"
           gomobile bind -v             -androidapi 26             -javapkg=io.nekohasekai             -target=android/arm,android/arm64             -trimpath             -ldflags="-X github.com/sagernet/sing-box/constant.Version=$VERSION -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="             -tags="with_quic,with_utls,badlinkname,tfogo_checklinkname0"             -o "${{ github.workspace }}/app/libs/libbox.aar"             ./experimental/libbox
 

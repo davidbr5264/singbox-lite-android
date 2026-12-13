@@ -41,9 +41,13 @@ object VpnStateBridge {
     fun logFile(context: Context): File = File(context.filesDir, LOG_FILE_NAME)
     private fun logLockFile(context: Context): File = File(context.filesDir, LOG_LOCK_NAME)
 
-    private inline fun <T> withLogLock(context: Context, crossinline block: () -> T): T {
+    private val logMutex = Any()
+
+    // FileChannel.lock() guards against the other process only; a second thread in the same process
+    // would get OverlappingFileLockException, so serialise threads first.
+    private inline fun <T> withLogLock(context: Context, crossinline block: () -> T): T = synchronized(logMutex) {
         context.filesDir.mkdirs()
-        return RandomAccessFile(logLockFile(context), "rw").use { raf ->
+        RandomAccessFile(logLockFile(context), "rw").use { raf ->
             raf.channel.lock().use {
                 block()
             }
