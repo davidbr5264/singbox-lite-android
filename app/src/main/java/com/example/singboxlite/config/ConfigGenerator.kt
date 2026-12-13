@@ -269,6 +269,7 @@ object ConfigGenerator {
                     put("172.16.0.0/12")
                     put("192.168.0.0/16")
                 })
+                put("action", "route")
                 put("outbound", "direct")
             })
         })
@@ -276,13 +277,9 @@ object ConfigGenerator {
         put("final", "proxy")
     }
 
-    private fun JSONObject.applyDialOptions(isDomain: Boolean, isTcpBased: Boolean) {
+    private fun JSONObject.applyDialOptions(isDomain: Boolean) {
         put("connect_timeout", "5s")
         if (isDomain) put("domain_resolver", "bootstrap_dns")
-        if (isTcpBased) {
-            put("tcp_keep_alive", "5m")
-            put("tcp_keep_alive_interval", "75s")
-        }
     }
 
     private fun decodeFlexibleBase64(input: String): String? {
@@ -412,7 +409,7 @@ object ConfigGenerator {
             put("server_port", port)
             put("uuid", uuid)
             put("packet_encoding", "xudp")
-            applyDialOptions(isDomain = isDomain, isTcpBased = true)
+            applyDialOptions(isDomain = isDomain)
             if (flow == "xtls-rprx-vision" && type.equals("tcp", ignoreCase = true) && hasTls) {
                 put("flow", flow)
             }
@@ -440,7 +437,7 @@ object ConfigGenerator {
             put("server", host)
             put("server_port", port)
             put("password", password)
-            applyDialOptions(isDomain = isDomain, isTcpBased = false)
+            applyDialOptions(isDomain = isDomain)
             if (obfs != null) {
                 put("obfs", JSONObject().apply {
                     put("type", obfs)
@@ -473,7 +470,7 @@ object ConfigGenerator {
             put("congestion_control", getParam(uri, "congestion_control") ?: "bbr")
             put("udp_relay_mode", getParam(uri, "udp_relay_mode")?.takeIf { it.isNotBlank() } ?: "native")
             put("heartbeat", "10s")
-            applyDialOptions(isDomain = isDomain, isTcpBased = false)
+            applyDialOptions(isDomain = isDomain)
             put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
         }
     }
@@ -495,7 +492,7 @@ object ConfigGenerator {
             put("server", host)
             put("server_port", port)
             put("password", password)
-            applyDialOptions(isDomain = isDomain, isTcpBased = true)
+            applyDialOptions(isDomain = isDomain)
             if (security != "none") {
                 put("tls", buildTlsBlock(uri, host, isReality = security == "reality", strictTlsVerify = strictTlsVerify))
             }
@@ -517,7 +514,7 @@ object ConfigGenerator {
         put("server", host)
         put("server_port", port)
         put("password", password)
-        applyDialOptions(isDomain = isDomain, isTcpBased = true)
+        applyDialOptions(isDomain = isDomain)
         put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
     }
 
@@ -550,7 +547,7 @@ object ConfigGenerator {
             put("server_port", port)
             put("method", method)
             put("password", parts.getOrElse(1) { "" })
-            applyDialOptions(isDomain = isDomain, isTcpBased = true)
+            applyDialOptions(isDomain = isDomain)
         }
     }
 
