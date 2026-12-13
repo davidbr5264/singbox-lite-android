@@ -42,7 +42,7 @@ object ConfigGenerator {
             // Omit log.output so libbox routes all sing-box core logs through
             // PlatformInterface.writeDebugMessage() for redaction & safe rotation.
             put("log", JSONObject().apply {
-                put("level", "warn")
+                put("level", "info")
                 put("timestamp", true)
             })
 
@@ -84,7 +84,7 @@ object ConfigGenerator {
                         put("type", "urltest")
                         put("tag", "auto")
                         put("outbounds", JSONArray().apply { nodeTags.forEach { put(it) } })
-                        put("url", "https://1.1.1.1/generate_204")
+                        put("url", "https://cp.cloudflare.com/generate_204")
                         put("interval", "10m")
                         put("idle_timeout", "30m")
                         put("tolerance", 50)
@@ -133,14 +133,15 @@ object ConfigGenerator {
                 })
             })
             put(JSONObject().apply {
-                put("tag", "bootstrap_dns")
+                put("tag", "remote_dns_google")
                 put("type", "https")
-                put("server", "1.1.1.1")
+                put("server", "8.8.8.8")
                 put("server_port", 443)
                 put("path", "/dns-query")
+                put("detour", "proxy")
                 put("tls", JSONObject().apply {
                     put("enabled", true)
-                    put("server_name", "cloudflare-dns.com")
+                    put("server_name", "dns.google")
                     put("min_version", "1.2")
                 })
             })
@@ -171,7 +172,7 @@ object ConfigGenerator {
             if (proxyDomains.isNotEmpty()) {
                 put(JSONObject().apply {
                     put("action", "route")
-                    put("server", "bootstrap_dns")
+                    put("server", "local_dns")
                     put("domain", JSONArray().apply {
                         proxyDomains.forEach { put(it) }
                     })
@@ -185,6 +186,14 @@ object ConfigGenerator {
                     put(".local")
                 })
             })
+            put(JSONObject().apply {
+                put("action", "route")
+                put("server", "remote_dns_google")
+                put("domain_suffix", JSONArray().apply {
+                    put(".googleapis.com")
+                    put(".gstatic.com")
+                })
+            })
         })
 
         put("final", "remote_dns")
@@ -192,7 +201,7 @@ object ConfigGenerator {
 
     private fun buildRouteSection(): JSONObject = JSONObject().apply {
         put("default_domain_resolver", JSONObject().apply {
-            put("server", "bootstrap_dns")
+            put("server", "local_dns")
         })
         put("auto_detect_interface", true)
 
@@ -277,8 +286,8 @@ object ConfigGenerator {
     }
 
     private fun JSONObject.applyDialOptions(isDomain: Boolean) {
-        put("connect_timeout", "5s")
-        if (isDomain) put("domain_resolver", "bootstrap_dns")
+        put("connect_timeout", "10s")
+        if (isDomain) put("domain_resolver", "local_dns")
     }
 
     private fun decodeFlexibleBase64(input: String): String? {
