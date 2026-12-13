@@ -56,7 +56,8 @@ object ConfigGenerator {
         rawInput: String,
         strictTlsVerify: Boolean = true,
         selectedNodeTag: String? = null,
-        cacheDbPath: String? = null
+        cacheDbPath: String? = null,
+        bypassDomains: List<String> = emptyList()
     ): String {
         val parsedNodes = parseAllNodes(rawInput, strictTlsVerify)
         require(parsedNodes.isNotEmpty()) {
@@ -72,7 +73,7 @@ object ConfigGenerator {
                 put("timestamp", true)
             })
 
-            put("dns", buildDnsSection(proxyDomains))
+            put("dns", buildDnsSection(proxyDomains, bypassDomains))
 
             put("inbounds", JSONArray().apply {
                 put(JSONObject().apply {
@@ -82,6 +83,9 @@ object ConfigGenerator {
                         put("172.18.0.1/30")
                     })
                     put("mtu", 1400)
+                    // libbox is built without gVisor. The system stack only works when this app's own
+                    // package is inside the VPN (see BoxVpnService.applyPerAppRouting).
+                    put("stack", "system")
                     put("auto_route", true)
                     put("udp_timeout", "45s")
                 })
@@ -124,7 +128,7 @@ object ConfigGenerator {
                 })
             })
 
-            put("route", buildRouteSection())
+            put("route", buildRouteSection(bypassDomains))
 
             if (!cacheDbPath.isNullOrBlank()) {
                 put("experimental", JSONObject().apply {
@@ -140,7 +144,7 @@ object ConfigGenerator {
         return rootConfig.toString()
     }
 
-    private fun buildDnsSection(proxyDomains: Set<String>): JSONObject = JSONObject().apply {
+    private fun buildDnsSection(proxyDomains: Set<String>, bypassDomains: List<String>): JSONObject = JSONObject().apply {
         put("strategy", "ipv4_only")
         put("optimistic", true)
         put("servers", JSONArray().apply {
@@ -210,6 +214,14 @@ object ConfigGenerator {
                     put(".local")
                 })
             })
+            // Bypassed domains resolve on the physical network, so CDNs return addresses local to it.
+            if (bypassDomains.isNotEmpty()) {
+                put(JSONObject().apply {
+                    put("action", "route")
+                    put("server", "local_dns")
+                    put("domain_suffix", JSONArray().apply { bypassDomains.forEach { put(it) } })
+                })
+            }
             put(JSONObject().apply {
                 put("action", "route")
                 put("server", "remote_dns_google")
@@ -223,7 +235,7 @@ object ConfigGenerator {
         put("final", "remote_dns")
     }
 
-    private fun buildRouteSection(): JSONObject = JSONObject().apply {
+    private fun buildRouteSection(bypassDomains: List<String>): JSONObject = JSONObject().apply {
         put("default_domain_resolver", JSONObject().apply {
             put("server", "local_dns")
         })
@@ -252,6 +264,15 @@ object ConfigGenerator {
                 put("ip_version", 6)
                 put("action", "reject")
             })
+            // User bypass list, matched on the sniffed TLS SNI / HTTP Host / QUIC name. It precedes the
+            // rejects below so that bypassed sites may also use QUIC directly.
+            if (bypassDomains.isNotEmpty()) {
+                put(JSONObject().apply {
+                    put("domain_suffix", JSONArray().apply { bypassDomains.forEach { put(it) } })
+                    put("action", "route")
+                    put("outbound", "direct")
+                })
+            }
             // 4. Reject UDP QUIC (443 -> forces HTTP/2 TCP), local discovery (mDNS/LLMNR/NetBIOS/SSDP),
             //    WebRTC STUN/TURN leak ports, link-local, CGNAT, multicast, and broadcast ranges
             put(JSONObject().apply {
@@ -289,8 +310,10 @@ object ConfigGenerator {
                 })
                 put("action", "reject")
             })
-            // 5. Reject external DNS-over-TLS (port 853) to prevent unproxied DNS leaks
+            // 5. Refuse DoT on the TUN resolver so Android's automatic Private DNS falls back to port 53 at
+            //    once. Other DoT servers go through the proxy, so a Private DNS hostname keeps working.
             put(JSONObject().apply {
+                put("ip_cidr", JSONArray().apply { put("172.18.0.2/32") })
                 put("port", JSONArray().apply { put(853) })
                 put("action", "reject")
             })
@@ -455,7 +478,15 @@ object ConfigGenerator {
                 put("tls", buildTlsBlock(uri, host, isReality = security == "reality", strictTlsVerify = strictTlsVerify))
             }
             buildTransportBlock(uri, type)?.let { put("transport", it) }
+            forceHttp11ForUpgradeTransports(this, type)
         }
+    }
+
+    // WebSocket and HTTPUpgrade need HTTP/1.1; links often advertise alpn=h2,http/1.1, which negotiates h2.
+    private fun forceHttp11ForUpgradeTransports(outbound: JSONObject, type: String) {
+        if (type != "ws" && type != "httpupgrade") return
+        val tls = outbound.optJSONObject("tls") ?: return
+        if (tls.has("alpn")) tls.put("alpn", JSONArray().apply { put("http/1.1") })
     }
 
     private fun parseHysteria2(
@@ -544,6 +575,7 @@ object ConfigGenerator {
                 put("tls", buildTlsBlock(uri, host, isReality = security == "reality", strictTlsVerify = strictTlsVerify))
             }
             buildTransportBlock(uri, type)?.let { put("transport", it) }
+            forceHttp11ForUpgradeTransports(this, type)
         }
     }
 

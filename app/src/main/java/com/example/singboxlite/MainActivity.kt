@@ -13,6 +13,8 @@ import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -39,6 +41,7 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import com.example.singboxlite.config.BypassDomains
 import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.InstalledAppInfo
 import com.example.singboxlite.config.NodeSummary
@@ -93,6 +96,7 @@ class MainActivity : Activity() {
     private var selectedNodeTag: String? = null
     private var perAppMode: PerAppMode = PerAppMode.ALL
     private var selectedPackages: Set<String> = emptySet()
+    private var bypassDomains: List<String> = emptyList()
     private var isRunning: Boolean = false
     private var parsedNodes: List<NodeSummary> = emptyList()
     private val latencyMap = mutableMapOf<String, Int>()
@@ -103,6 +107,7 @@ class MainActivity : Activity() {
     private lateinit var strictTlsSwitch: Switch
     private lateinit var connectBtn: Button
     private lateinit var perAppBtn: Button
+    private lateinit var bypassBtn: Button
     private lateinit var nodesHeaderRow: LinearLayout
     private lateinit var nodesTitleView: TextView
     private lateinit var pingAllBtn: Button
@@ -149,6 +154,7 @@ class MainActivity : Activity() {
         selectedNodeTag = SecureStorage.getSelectedNodeTag(this)
         perAppMode = PerAppPrefs.getMode(this)
         selectedPackages = PerAppPrefs.getSelectedPackages(this)
+        bypassDomains = SecureStorage.getBypassDomains(this)
         isRunning = VpnStateBridge.isRunning(this)
 
         setContentView(buildRootView())
@@ -357,6 +363,9 @@ class MainActivity : Activity() {
             requestQuickSettingsTile()
         }
         root.addView(makeActionRow(perAppBtn, tileBtn), marginParams(top = 6))
+
+        bypassBtn = makeActionButton("Bypass Domains (${bypassDomains.size})") { showBypassDomainsDialog() }
+        root.addView(bypassBtn, marginParams(top = 6))
 
         val killSwitchBtn = makeActionButton("Kill-Switch Settings") {
             runCatching { startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
@@ -718,10 +727,86 @@ class MainActivity : Activity() {
 
     private fun measureTcpPingMs(host: String, port: Int, timeoutMs: Int = 3000): Int =
         runCatching {
+            // While connected this app is inside the VPN: ping over the physical network, not the proxy.
+            val network = physicalNetwork()
+            val address = network?.getByName(host)?.let { InetSocketAddress(it, port) }
+                ?: InetSocketAddress(host, port)
             val start = SystemClock.elapsedRealtime()
-            Socket().use { it.connect(InetSocketAddress(host, port), timeoutMs) }
+            Socket().use {
+                network?.bindSocket(it)
+                it.connect(address, timeoutMs)
+            }
             (SystemClock.elapsedRealtime() - start).toInt().coerceAtLeast(1)
         }.getOrDefault(-1)
+
+    /** The non-VPN network to measure on while the tunnel is up; null when the system default will do. */
+    @Suppress("DEPRECATION")
+    private fun physicalNetwork(): android.net.Network? {
+        if (!isRunning) return null
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return null
+        return cm.allNetworks
+            .mapNotNull { net -> cm.getNetworkCapabilities(net)?.let { net to it } }
+            .filter { (_, caps) ->
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            }
+            .maxByOrNull { (_, caps) ->
+                (if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 2 else 0) +
+                    (if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) 1 else 0)
+            }?.first
+    }
+
+    private fun showBypassDomainsDialog() {
+        val input = EditText(this).apply {
+            hint = "example.com\nbank.com.sg\n*.internal.net"
+            setHintTextColor(TEXT_SECONDARY)
+            setTextColor(TEXT_PRIMARY)
+            textSize = 13f
+            minLines = 6
+            maxLines = 12
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            background = roundedBox(SURFACE_DARK, BORDER_MUTED)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setText(bypassDomains.joinToString("\n"))
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+            addView(TextView(this@MainActivity).apply {
+                text = "One domain per line. These connect directly, without the proxy. " +
+                    "A domain includes its subdomains; *.domain means subdomains only."
+                setTextColor(TEXT_SECONDARY)
+                textSize = 12f
+            })
+            addView(input, marginParams(top = 8))
+        }
+
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Proxy Bypass Domains")
+            .setView(root)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ -> saveBypassDomains(input.text.toString()) }
+            .show()
+    }
+
+    private fun saveBypassDomains(text: String) {
+        val result = BypassDomains.parse(text)
+        bypassDomains = result.domains
+        SecureStorage.setBypassDomains(this, bypassDomains)
+        bypassBtn.text = "Bypass Domains (${bypassDomains.size})"
+        if (isRunning && shareInput.isNotBlank()) {
+            persistLinksIfDirty()
+            startService(BoxVpnService.reloadIntent(this, strictTlsVerify, selectedNodeTag))
+        }
+        if (result.invalid.isEmpty()) {
+            setBanner("Saved ${bypassDomains.size} bypass domain(s).")
+        } else {
+            val shown = result.invalid.take(3).joinToString(", ")
+            setBanner("Saved ${bypassDomains.size}; ignored ${result.invalid.size} invalid: $shown", isError = true)
+        }
+    }
 
     private fun refreshLogs() {
         val file = VpnStateBridge.logFile(this)

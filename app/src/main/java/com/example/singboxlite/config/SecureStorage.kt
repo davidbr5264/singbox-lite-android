@@ -26,6 +26,7 @@ object SecureStorage {
     private const val KEY_SELECTED_NODE = "selected_node_tag"
     private const val KEY_PER_APP_MODE = "per_app_mode"
     private const val KEY_PER_APP_PACKAGES = "per_app_packages"
+    private const val KEY_BYPASS_DOMAINS = "bypass_domains"
 
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
@@ -228,6 +229,17 @@ object SecureStorage {
     fun setStrictTlsVerify(context: Context, enabled: Boolean) {
         updateState(context) { obj ->
             obj.put(KEY_STRICT_TLS, enabled)
+        }
+    }
+
+    fun getBypassDomains(context: Context): List<String> = withStateLock(context) { obj ->
+        val arr = obj.optJSONArray(KEY_BYPASS_DOMAINS) ?: return@withStateLock emptyList()
+        (0 until arr.length()).map { arr.optString(it, "") }.filter { it.isNotBlank() }
+    }
+
+    fun setBypassDomains(context: Context, domains: List<String>) {
+        updateState(context) { obj ->
+            obj.put(KEY_BYPASS_DOMAINS, JSONArray().apply { domains.forEach { put(it) } })
         }
     }
 

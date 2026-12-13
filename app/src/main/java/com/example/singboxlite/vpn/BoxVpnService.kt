@@ -14,13 +14,17 @@ import android.net.IpPrefix
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.service.quicksettings.TileService
 import android.system.Os
+import android.system.OsConstants
 import com.example.singboxlite.MainActivity
 import com.example.singboxlite.R
 import com.example.singboxlite.config.ConfigGenerator
@@ -106,6 +110,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var activeUnderlyingNetwork: Network? = null
 
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private val networkThread = lazy { HandlerThread("sb-network").apply { start() } }
     private var lastReportedInterface: String = ""
     private var lastNotificationStatus: String = ""
     private var pendingPerAppMode: PerAppMode? = null
@@ -165,7 +170,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             rawInput = rawLinks,
             strictTlsVerify = strictTls,
             selectedNodeTag = selectedNode,
-            cacheDbPath = File(filesDir, "cache.db").absolutePath
+            cacheDbPath = File(filesDir, "cache.db").absolutePath,
+            bypassDomains = SecureStorage.getBypassDomains(this)
         )
         val skipped = ConfigGenerator.countSkippedLinks(rawLinks, strictTls)
         if (skipped > 0) appendLog("WARN: Skipped $skipped invalid or unsupported link(s).")
@@ -423,29 +429,31 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val rawSelected = pendingPerAppPackages ?: PerAppPrefs.getSelectedPackages(this)
         val selected = rawSelected.filter { it.isNotBlank() && it != packageName }
 
+        // This app must stay inside the VPN: the system stack accepts app TCP connections on a local
+        // socket whose replies have to return through the TUN. The core's outbound sockets avoid the
+        // loop individually through protect() in autoDetectInterfaceControl().
         when (mode) {
-            PerAppMode.ALL -> {
-                builder.addDisallowedApplication(packageName)
-                appendLog("INFO: Per-app routing = All Apps")
-            }
+            PerAppMode.ALL -> appendLog("INFO: Per-app routing = All Apps")
             PerAppMode.INCLUDE -> {
                 val addedCount = selected.count { runCatching { builder.addAllowedApplication(it) }.isSuccess }
                 if (addedCount == 0) {
-                    builder.addDisallowedApplication(packageName)
                     appendLog("WARN: Proxy Selected has 0 valid apps; defaulting to All Apps")
                 } else {
+                    builder.addAllowedApplication(packageName)
                     appendLog("INFO: Per-app routing = Proxy Only ($addedCount apps)")
                 }
             }
             PerAppMode.EXCLUDE -> {
-                builder.addDisallowedApplication(packageName)
                 val excludedCount = selected.count { runCatching { builder.addDisallowedApplication(it) }.isSuccess }
                 appendLog("INFO: Per-app routing = Bypass ($excludedCount apps)")
             }
         }
     }
 
-    override fun autoDetectInterfaceControl(fd: Int) { protect(fd) }
+    override fun autoDetectInterfaceControl(fd: Int) {
+        // An unprotected core socket would loop back into the TUN, so fail loudly instead.
+        check(protect(fd)) { "VpnService.protect() failed" }
+    }
     override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
 
     override fun findConnectionOwner(
@@ -473,7 +481,24 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
 
         defaultNetworkCallback = callback
-        runCatching { cm.registerDefaultNetworkCallback(callback) }
+        runCatching { registerPhysicalNetworkCallback(cm, callback) }
+            .onFailure { appendLog("ERROR: Cannot monitor the network: ${it.message}") }
+    }
+
+    // This app is inside its own VPN, so its "default network" is the TUN itself. Ask for the best
+    // non-VPN network instead (NetworkRequest excludes VPNs unless told otherwise).
+    private fun registerPhysicalNetworkCallback(cm: ConnectivityManager, callback: ConnectivityManager.NetworkCallback) {
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+            .build()
+        val handler = Handler(networkThread.value.looper)
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+                cm.registerBestMatchingNetworkCallback(request, callback, handler)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> cm.requestNetwork(request, callback, handler)
+            else -> cm.registerDefaultNetworkCallback(callback)
+        }
     }
 
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
@@ -507,8 +532,15 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             return
         }
 
+        // With the VPN already up (reload, network loss) activeNetwork is the VPN: prefer a validated,
+        // unmetered physical network over whatever happens to be listed first.
         @Suppress("DEPRECATION")
-        val fallback = cm.allNetworks.firstOrNull { cm.isPhysicalInternet(it) != null }
+        val fallback = cm.allNetworks
+            .mapNotNull { net -> cm.isPhysicalInternet(net)?.let { net to it } }
+            .maxByOrNull { (_, caps) ->
+                (if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 2 else 0) +
+                    (if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) 1 else 0)
+            }?.first
         if (fallback != null) {
             reportNetwork(cm, fallback, listener)
         } else {
@@ -644,8 +676,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             for (dns in rawDns) {
                 dns.hostAddress?.substringBefore('%')?.let(dnsList::add)
             }
-            // Go net.Flags: FlagUp=1, FlagBroadcast=2, FlagPointToPoint=8, FlagMulticast=16, FlagRunning=32
-            val flags = 1 or 32 or (if (sysIf.supportsMulticast()) 16 else 0) or (if (sysIf.isPointToPoint) 8 else 2)
+            // libbox decodes these as Linux IFF_* bits, not as Go net.Flags.
+            var flags = OsConstants.IFF_UP or OsConstants.IFF_RUNNING
+            if (sysIf.supportsMulticast()) flags = flags or OsConstants.IFF_MULTICAST
+            flags = flags or if (sysIf.isPointToPoint) OsConstants.IFF_POINTOPOINT else OsConstants.IFF_BROADCAST
 
             io.nekohasekai.libbox.NetworkInterface().apply {
                 name = ifName
@@ -755,6 +789,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         sessionGeneration.incrementAndGet()
         stopCore(asyncClose = false)
         dnsExecutor.shutdownNow()
+        if (networkThread.isInitialized()) networkThread.value.quitSafely()
         coreExecutor.shutdownNow()
         super.onDestroy()
     }
