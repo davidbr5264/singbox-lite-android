@@ -363,7 +363,7 @@ object ConfigGenerator {
             "hy2", "hysteria2" -> parseHysteria2(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
             "tuic" -> parseTuic(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
             "trojan" -> parseTrojan(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
-            "ss" -> parseShadowsocks(tag, host, port, userInfo, isDomain)
+            "ss" -> parseShadowsocks(tag, host, port, userInfo, isDomain, strictTlsVerify)
             "anytls" -> parseAnyTls(uri, tag, host, port, userInfo, isDomain, strictTlsVerify)
             else -> null
         } ?: return null
@@ -511,13 +511,19 @@ object ConfigGenerator {
         put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify))
     }
 
+    private val weakShadowsocksMethods = setOf(
+        "none", "plain", "rc4", "rc4-md5", "des-cfb", "bf-cfb",
+        "aes-128-ctr", "aes-192-ctr", "aes-256-ctr"
+    )
+
     private fun parseShadowsocks(
         tag: String,
         host: String,
         port: Int,
         userInfo: String,
-        isDomain: Boolean
-    ): JSONObject {
+        isDomain: Boolean,
+        strictTlsVerify: Boolean
+    ): JSONObject? {
         val decoded = if (userInfo.contains(":")) {
             userInfo
         } else {
@@ -526,12 +532,15 @@ object ConfigGenerator {
             }.getOrDefault(userInfo)
         }
         val parts = decoded.split(":", limit = 2)
+        val method = parts.getOrElse(0) { "aes-256-gcm" }.trim().lowercase()
+        if (strictTlsVerify && method in weakShadowsocksMethods) return null
+
         return JSONObject().apply {
             put("type", "shadowsocks")
             put("tag", tag)
             put("server", host)
             put("server_port", port)
-            put("method", parts.getOrElse(0) { "aes-256-gcm" })
+            put("method", method)
             put("password", parts.getOrElse(1) { "" })
             applyDialOptions(isDomain = isDomain, isTcpBased = true)
         }
