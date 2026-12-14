@@ -295,7 +295,7 @@ class MainActivity : Activity() {
         }
         home.addView(linkInput)
         strictTlsSwitch = Switch(this).apply {
-            text = "Verify TLS certificates"
+            text = "Strict security"
             setTextColor(TEXT_PRIMARY)
             textSize = 14f
             isChecked = strictTlsVerify
@@ -303,7 +303,9 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, checked ->
                 strictTlsVerify = checked
                 SecureStorage.setStrictTlsVerify(this@MainActivity, checked)
-                setBanner(if (checked) "Certificate verification on." else "Links with insecure=1 skip verification.")
+                reparseNodes(initial = false)
+                setBanner(if (checked) "Strict security on. Reconnect to apply."
+                    else "Unencrypted and unverified links allowed. Reconnect to apply.", isError = !checked)
             }
         }
         perAppBtn = row("Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}") { showPerAppDialog() }
@@ -458,7 +460,7 @@ class MainActivity : Activity() {
     }
 
     private fun reparseNodes(initial: Boolean) {
-        parsedNodes = runCatching { ConfigGenerator.extractNodeSummaries(shareInput) }.getOrDefault(emptyList())
+        parsedNodes = runCatching { ConfigGenerator.extractNodeSummaries(shareInput, strictTlsVerify) }.getOrDefault(emptyList())
         val validKeys = parsedNodes.mapTo(HashSet()) { latencyKey(it) }
         latencyMap.keys.retainAll(validKeys)
 

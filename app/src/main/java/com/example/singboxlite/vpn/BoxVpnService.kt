@@ -170,9 +170,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             rawInput = rawLinks,
             strictTlsVerify = strictTls,
             selectedNodeTag = selectedNode,
-            cacheDbPath = File(filesDir, "cache.db").absolutePath,
             bypassDomains = SecureStorage.getBypassDomains(this)
         )
+        File(filesDir, "cache.db").delete() // DNS history written by earlier versions
         val skipped = ConfigGenerator.countSkippedLinks(rawLinks, strictTls)
         if (skipped > 0) appendLog("WARN: Skipped $skipped invalid or unsupported link(s).")
         return json to selectedNode

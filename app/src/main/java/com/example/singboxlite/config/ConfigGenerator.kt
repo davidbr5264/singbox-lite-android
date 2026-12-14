@@ -45,8 +45,8 @@ object ConfigGenerator {
         "aes-128-cfb", "aes-192-cfb", "aes-256-cfb", "chacha20-ietf", "xchacha20"
     )
 
-    fun extractNodeSummaries(rawInput: String): List<NodeSummary> =
-        parseAllNodes(rawInput, strictTlsVerify = true).map { it.summary }
+    fun extractNodeSummaries(rawInput: String, strictTlsVerify: Boolean = true): List<NodeSummary> =
+        parseAllNodes(rawInput, strictTlsVerify).map { it.summary }
 
     /** Links that are malformed or use features sing-box does not support, and are therefore left out. */
     fun countSkippedLinks(rawInput: String, strictTlsVerify: Boolean): Int =
@@ -56,7 +56,6 @@ object ConfigGenerator {
         rawInput: String,
         strictTlsVerify: Boolean = true,
         selectedNodeTag: String? = null,
-        cacheDbPath: String? = null,
         bypassDomains: List<String> = emptyList()
     ): String {
         val parsedNodes = parseAllNodes(rawInput, strictTlsVerify)
@@ -69,9 +68,13 @@ object ConfigGenerator {
             // No log.output: core logs reach CommandServerHandler.writeDebugMessage(),
             // which libbox only calls when SetupOptions.debug is true (see BoxVpnService).
             put("log", JSONObject().apply {
-                put("level", "info")
+                put("level", "warn") // info logs every destination
                 put("timestamp", true)
             })
+
+            // The Android system store also holds user-installed CAs, which could intercept the proxy and
+            // DoH connections. Strict mode trusts only the Mozilla list built into sing-box.
+            if (strictTlsVerify) put("certificate", JSONObject().apply { put("store", "mozilla") })
 
             put("dns", buildDnsSection(proxyDomains, bypassDomains))
 
@@ -129,16 +132,6 @@ object ConfigGenerator {
             })
 
             put("route", buildRouteSection(bypassDomains))
-
-            if (!cacheDbPath.isNullOrBlank()) {
-                put("experimental", JSONObject().apply {
-                    put("cache_file", JSONObject().apply {
-                        put("enabled", true)
-                        put("path", cacheDbPath)
-                        put("store_dns", true)
-                    })
-                })
-            }
         }
 
         return rootConfig.toString()
@@ -158,7 +151,7 @@ object ConfigGenerator {
                 put("tls", JSONObject().apply {
                     put("enabled", true)
                     put("server_name", "cloudflare-dns.com")
-                    put("min_version", "1.2")
+                    put("min_version", "1.3")
                 })
             })
             put(JSONObject().apply {
@@ -171,7 +164,7 @@ object ConfigGenerator {
                 put("tls", JSONObject().apply {
                     put("enabled", true)
                     put("server_name", "dns.google")
-                    put("min_version", "1.2")
+                    put("min_version", "1.3")
                 })
             })
             put(JSONObject().apply {
@@ -469,6 +462,7 @@ object ConfigGenerator {
         if (flow.isNotEmpty() && flow != "xtls-rprx-vision") return null
         if (security == "reality" && !hasValidRealityParams(uri)) return null
         val hasTls = security == "tls" || security == "reality"
+        if (strictTlsVerify && !hasTls) return null
 
         return JSONObject().apply {
             put("type", "vless")
@@ -571,6 +565,7 @@ object ConfigGenerator {
         val security = getParam(uri, "security")?.lowercase() ?: "tls"
         val type = transportType(uri) ?: return null
         if (security == "reality" && !hasValidRealityParams(uri)) return null
+        if (strictTlsVerify && security == "none") return null
         return JSONObject().apply {
             put("type", "trojan")
             put("tag", tag)
