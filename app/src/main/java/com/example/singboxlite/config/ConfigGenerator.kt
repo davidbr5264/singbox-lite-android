@@ -219,7 +219,7 @@ object ConfigGenerator {
                 put(JSONObject().apply {
                     put("action", "route")
                     put("server", "local_dns")
-                    put("domain_suffix", JSONArray().apply { bypassDomains.forEach { put(it) } })
+                    putBypassMatch(this, bypassDomains)
                 })
             }
             put(JSONObject().apply {
@@ -233,6 +233,13 @@ object ConfigGenerator {
         })
 
         put("final", "remote_dns")
+    }
+
+    // sing-box ORs "domain" (exact) with "domain_suffix" inside one rule.
+    private fun putBypassMatch(rule: JSONObject, entries: List<String>) {
+        val (exact, suffix) = entries.partition { it.startsWith("full:") }
+        if (exact.isNotEmpty()) rule.put("domain", JSONArray().apply { exact.forEach { put(it.removePrefix("full:")) } })
+        if (suffix.isNotEmpty()) rule.put("domain_suffix", JSONArray().apply { suffix.forEach { put(it) } })
     }
 
     private fun buildRouteSection(bypassDomains: List<String>): JSONObject = JSONObject().apply {
@@ -268,7 +275,7 @@ object ConfigGenerator {
             // rejects below so that bypassed sites may also use QUIC directly.
             if (bypassDomains.isNotEmpty()) {
                 put(JSONObject().apply {
-                    put("domain_suffix", JSONArray().apply { bypassDomains.forEach { put(it) } })
+                    putBypassMatch(this, bypassDomains)
                     put("action", "route")
                     put("outbound", "direct")
                 })

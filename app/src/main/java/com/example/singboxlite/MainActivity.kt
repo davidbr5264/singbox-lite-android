@@ -3,16 +3,13 @@ package com.example.singboxlite
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.StatusBarManager
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.VpnService
@@ -48,7 +45,6 @@ import com.example.singboxlite.config.NodeSummary
 import com.example.singboxlite.config.PerAppMode
 import com.example.singboxlite.config.PerAppPrefs
 import com.example.singboxlite.config.SecureStorage
-import com.example.singboxlite.vpn.BoxTileService
 import com.example.singboxlite.vpn.BoxVpnService
 import com.example.singboxlite.vpn.VpnStateBridge
 import java.net.InetSocketAddress
@@ -68,16 +64,16 @@ class MainActivity : Activity() {
         private const val LOG_POLL_MS = 2000L
         private const val PARSE_DEBOUNCE_MS = 250L
 
-        private const val BG_DARK = 0xFF101418.toInt()
-        private const val SURFACE_DARK = 0xFF1A2027.toInt()
-        private const val SELECTED_BG = 0xFF15302F.toInt()
-        private const val BORDER_MUTED = 0xFF2C3640.toInt()
-        private const val ACCENT_BLUE = 0xFF4FD1C5.toInt()
-        private const val TEXT_PRIMARY = 0xFFEDEDED.toInt()
-        private const val TEXT_SECONDARY = 0xFFA5A5A5.toInt()
-        private const val ERROR_RED = 0xFFF28B82.toInt()
-        private const val PING_GREEN = 0xFF81C995.toInt()
-        private const val PING_AMBER = 0xFFFDD663.toInt()
+        private const val BG_DARK = 0xFFF5F6F7.toInt()
+        private const val SURFACE_DARK = 0xFFFFFFFF.toInt()
+        private const val SELECTED_BG = 0xFFEAF0F6.toInt()
+        private const val BORDER_MUTED = 0xFFDDE1E6.toInt()
+        private const val ACCENT_BLUE = 0xFF2F5D8A.toInt()
+        private const val TEXT_PRIMARY = 0xFF1F2328.toInt()
+        private const val TEXT_SECONDARY = 0xFF667079.toInt()
+        private const val ERROR_RED = 0xFFB3403A.toInt()
+        private const val PING_GREEN = 0xFF3C7A57.toInt()
+        private const val PING_AMBER = 0xFF8A6D1F.toInt()
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -303,24 +299,26 @@ class MainActivity : Activity() {
             setTextColor(TEXT_PRIMARY)
             textSize = 14f
             isChecked = strictTlsVerify
-            setPadding(dp(4), dp(14), dp(4), dp(14))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
             setOnCheckedChangeListener { _, checked ->
                 strictTlsVerify = checked
                 SecureStorage.setStrictTlsVerify(this@MainActivity, checked)
                 setBanner(if (checked) "Certificate verification on." else "Links with insecure=1 skip verification.")
             }
         }
-        home.addView(strictTlsSwitch)
         perAppBtn = row("Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}") { showPerAppDialog() }
         bypassBtn = row("Bypass Domains (${bypassDomains.size})") { showBypassDomainsDialog() }
-        home.addView(perAppBtn)
-        home.addView(bypassBtn)
-        home.addView(row("Add Quick Settings tile") { requestQuickSettingsTile() })
-        home.addView(row("Always-on VPN and kill switch") {
-            runCatching { startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
-                .onFailure { setBanner("Open Android Settings, then VPN.", isError = true) }
-        })
-        home.addView(row("Wipe saved links and logs") {
+        val group = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBox(SURFACE_DARK, BORDER_MUTED, radiusDp = 10)
+            addView(strictTlsSwitch)
+            addView(divider())
+            addView(perAppBtn)
+            addView(divider())
+            addView(bypassBtn)
+        }
+        home.addView(group, marginParams(top = 12))
+        home.addView(flatButton("Wipe saved links and logs") {
             linksDirty = false
             SecureStorage.wipeLinks(this)
             shareInput = ""
@@ -329,7 +327,7 @@ class MainActivity : Activity() {
             latencyMap.clear()
             clearLog()
             setBanner("Saved links and logs wiped.")
-        })
+        }.apply { setTextColor(ERROR_RED) }, marginParams(top = 8))
 
         // Servers
         val servers = column(BG_DARK)
@@ -381,6 +379,8 @@ class MainActivity : Activity() {
         }
         root.addView(bannerView)
         connectBtn = Button(this).apply {
+            isAllCaps = false
+            stateListAnimator = null
             textSize = 17f
             setTypeface(null, Typeface.BOLD)
             setOnClickListener {
@@ -420,9 +420,14 @@ class MainActivity : Activity() {
         textSize = 14f
         gravity = Gravity.CENTER_VERTICAL or Gravity.START
         setTextColor(TEXT_PRIMARY)
-        background = roundedBox(SURFACE_DARK, BORDER_MUTED, radiusDp = 6)
+        minHeight = dp(52)
+        stateListAnimator = null
         setPadding(dp(14), dp(10), dp(14), dp(10))
-        layoutParams = marginParams(top = 6)
+    }
+
+    private fun divider() = View(this).apply {
+        setBackgroundColor(BORDER_MUTED)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
     }
 
     private fun clearLog() {
@@ -446,10 +451,10 @@ class MainActivity : Activity() {
     private fun updateConnectionUi() {
         statusView.text = if (isRunning) "● Connected" else "○ Disconnected"
         statusView.setTextColor(if (isRunning) PING_GREEN else TEXT_SECONDARY)
-        connectBtn.text = if (isRunning) "STOP" else "START"
-        val color = if (isRunning) ERROR_RED else ACCENT_BLUE
+        connectBtn.text = if (isRunning) "Disconnect" else "Connect"
+        val color = if (isRunning) TEXT_PRIMARY else ACCENT_BLUE
         connectBtn.background = roundedBox(color, color, radiusDp = 6)
-        connectBtn.setTextColor(BG_DARK)
+        connectBtn.setTextColor(SURFACE_DARK)
     }
 
     private fun reparseNodes(initial: Boolean) {
@@ -555,7 +560,7 @@ class MainActivity : Activity() {
                     setTextColor(ACCENT_BLUE)
                     textSize = 11f
                     setTypeface(null, Typeface.BOLD)
-                    background = roundedBox(0xFF283548.toInt(), ACCENT_BLUE, strokeDp = 1, radiusDp = 6)
+                    background = roundedBox(0xFFEEF0F3.toInt(), ACCENT_BLUE, strokeDp = 1, radiusDp = 6)
                     setPadding(dp(6), dp(2), dp(6), dp(2))
                 })
 
@@ -745,14 +750,15 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(12), dp(16), dp(8))
             addView(TextView(this@MainActivity).apply {
                 text = "One domain per line. These connect directly, without the proxy. " +
-                    "A domain includes its subdomains; *.domain means subdomains only."
+                    "a.com includes subdomains, *.a.com is subdomains only, full:a.com is that host only, " +
+                    "and .sg covers a whole TLD."
                 setTextColor(TEXT_SECONDARY)
                 textSize = 12f
             })
             addView(input, marginParams(top = 8))
         }
 
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+        AlertDialog.Builder(this)
             .setTitle("Proxy Bypass Domains")
             .setView(root)
             .setNegativeButton("Cancel", null)
@@ -784,30 +790,6 @@ class MainActivity : Activity() {
         lastLogStamp = stamp
         val lines = VpnStateBridge.readRecentLogs(this)
         logsView.text = if (lines.isEmpty()) "No warnings or errors logged." else lines.joinToString("\n")
-    }
-
-    private fun requestQuickSettingsTile() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            getSystemService(StatusBarManager::class.java)?.requestAddTileService(
-                ComponentName(this, BoxTileService::class.java),
-                "sing-box VPN",
-                Icon.createWithResource(this, R.drawable.ic_vpn_tile),
-                mainExecutor
-            ) { resultCode ->
-                setBanner(
-                    when (resultCode) {
-                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
-                            "Added 'sing-box VPN' to Quick Settings."
-                        StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
-                            "'sing-box VPN' is already in Quick Settings."
-                        else ->
-                            "Pull down status bar, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings."
-                    }
-                )
-            }
-        } else {
-            setBanner("Pull down status bar twice, tap Edit (pencil), and drag 'sing-box VPN' into Quick Settings.")
-        }
     }
 
     private fun showPerAppDialog() {
@@ -978,7 +960,7 @@ class MainActivity : Activity() {
 
         renderApps()
 
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Per-App Proxy Routing")
             .setView(root)
             .setNegativeButton("Cancel", null)
