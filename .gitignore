@@ -8,3 +8,8 @@
 .externalNativeBuild
 .cxx
 app/libs/*.aar
+
+# Signing keys
+*.p12
+*.jks
+*.keystore

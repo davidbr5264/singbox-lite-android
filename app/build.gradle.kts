@@ -11,7 +11,7 @@ android {
         applicationId = "com.example.singboxlite"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toInt() ?: 1
         versionName = "1.0.0"
         resourceConfigurations += listOf("en")
     }
@@ -26,7 +26,12 @@ android {
     }
 
     signingConfigs {
-        getByName("debug") {
+        // Fixed key from the environment, so each build installs over the previous one.
+        create("release") {
+            storeFile = System.getenv("KEYSTORE_FILE")?.let { file(it) }
+            storePassword = System.getenv("KEYSTORE_PASSWORD")
+            keyAlias = "singbox"
+            keyPassword = System.getenv("KEYSTORE_PASSWORD")
             enableV1Signing = false
             enableV2Signing = true
         }
@@ -36,7 +41,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

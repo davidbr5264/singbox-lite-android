@@ -56,7 +56,17 @@ jobs:
           cache-read-only: false
 
       - name: Build Split APKs (armeabi-v7a & arm64-v8a)
-        run: gradle assembleRelease
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Add the KEYSTORE_BASE64 and KEYSTORE_PASSWORD repository secrets."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          KEYSTORE_FILE="$RUNNER_TEMP/release.p12" gradle assembleRelease
 
       - name: Upload armeabi-v7a APK
         uses: actions/upload-artifact@v4
