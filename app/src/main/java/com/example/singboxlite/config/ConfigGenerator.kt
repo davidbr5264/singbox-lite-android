@@ -58,10 +58,13 @@ object ConfigGenerator {
         lanShare: LanShare = LanShare()
     ): BuildResult {
         val lines = decodeInputLines(rawInput)
-        val parsedNodes = parseLines(lines, strictTlsVerify)
-        require(parsedNodes.isNotEmpty()) {
+        val allNodes = parseLines(lines, strictTlsVerify)
+        require(allNodes.isNotEmpty()) {
             "No valid vless, hy2, tuic, trojan, ss, or anytls links found."
         }
+        // A pinned node is the only one loaded: urltest would otherwise probe every node at each start.
+        // Choosing another node (or Auto) rebuilds the config and reloads the core.
+        val parsedNodes = allNodes.firstOrNull { it.summary.tag == selectedNodeTag }?.let(::listOf) ?: allNodes
 
         val proxyDomains = parsedNodes.mapNotNullTo(linkedSetOf()) { it.domainHost }
         val rootConfig = JSONObject().apply {
@@ -97,12 +100,9 @@ object ConfigGenerator {
 
             put("outbounds", JSONArray().apply {
                 if (parsedNodes.size == 1) {
-                    put(JSONObject(parsedNodes[0].outbound.toString()).apply {
-                        put("tag", "proxy")
-                    })
+                    put(parsedNodes[0].outbound.put("tag", "proxy"))
                 } else {
                     val nodeTags = parsedNodes.map { it.summary.tag }
-                    val effectiveDefault = selectedNodeTag?.takeIf { it in nodeTags } ?: "auto"
                     put(JSONObject().apply {
                         put("type", "selector")
                         put("tag", "proxy")
@@ -110,7 +110,7 @@ object ConfigGenerator {
                             put("auto")
                             nodeTags.forEach { put(it) }
                         })
-                        put("default", effectiveDefault)
+                        put("default", "auto")
                         put("interrupt_exist_connections", true)
                     })
                     put(JSONObject().apply {
@@ -135,7 +135,7 @@ object ConfigGenerator {
             put("route", buildRouteSection(bypassDomains, lanShare.enabled))
         }
 
-        return BuildResult(rootConfig.toString(), lines.size - parsedNodes.size)
+        return BuildResult(rootConfig.toString(), lines.size - allNodes.size)
     }
 
     // "mixed" serves HTTP and SOCKS5 on one port.

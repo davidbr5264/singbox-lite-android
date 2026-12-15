@@ -131,8 +131,7 @@ object VpnStateBridge {
                     .lineSequence()
                     .filter { it.isNotBlank() }
                     .toList()
-                    .takeLast(maxLines)
-                    .map(::sanitizeLog)
+                    .takeLast(maxLines) // already redacted by appendSanitizedLog()
             }
         }.getOrDefault(emptyList())
     }

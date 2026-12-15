@@ -15,3 +15,6 @@ Minimalist, lightweight Android VPN client powered by `sing-box` (`libbox`), fea
 - **LAN Sharing:** Optional HTTP + SOCKS5 proxy (default port 2080, password protected) for other devices on the same Wi-Fi, hotspot or USB tether. Set it as their proxy; apps that ignore proxy settings are not covered. SOCKS5 UDP may not work while the VPN is up.
 - **Quick Settings Status Bar Tile:** Add **sing-box VPN** next to Wi-Fi, Bluetooth, and Airplane mode to toggle the tunnel from anywhere.
 - **Share Link & Subscription Parser:** Supports `vless://`, `hy2://`, `tuic://`, `trojan://`, `ss://`, `anytls://`, and Base64 subscription payloads.
+
+## Slimmed core
+CI builds `libbox` with only the protocols this app generates (`libbox-patch/registry.go`), upstream's `with_low_memory` buffers, `GOGC=25` and a 48 MiB Go heap soft limit. Upload the `libbox-patch` folder together with the rest of the files. To support a new protocol, register it in that file as well.

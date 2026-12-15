@@ -31,10 +31,12 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -996,27 +998,42 @@ class MainActivity : Activity() {
         controlsRow.addView(clearBtn)
         filterSection.addView(controlsRow)
 
-        val appListScroll = ScrollView(this)
-        val appListContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        appListScroll.addView(appListContainer)
-        filterSection.addView(appListScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(280)))
-        root.addView(filterSection)
-
+        // A ListView creates views only for the rows on screen and reuses them, so every app can be listed.
         var currentFiltered: List<InstalledAppInfo> = emptyList()
+        val appAdapter = object : BaseAdapter() {
+            override fun getCount(): Int = currentFiltered.size
+            override fun getItem(position: Int): InstalledAppInfo = currentFiltered[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val cb = convertView as? CheckBox ?: CheckBox(this@MainActivity).apply {
+                    textSize = 12.5f
+                    setTextColor(TEXT_PRIMARY)
+                }
+                val app = currentFiltered[position]
+                cb.setOnCheckedChangeListener(null) // a reused row still holds the previous app's listener
+                cb.text = "${app.label}\n${app.packageName}"
+                cb.isChecked = app.packageName in draftSelected
+                cb.setOnCheckedChangeListener { _, checked ->
+                    if (checked) draftSelected.add(app.packageName) else draftSelected.remove(app.packageName)
+                    clearBtn.text = "Clear (${draftSelected.size})"
+                }
+                return cb
+            }
+        }
+        val loadingView = label("Loading installed apps...", 14f, TEXT_SECONDARY).apply {
+            setPadding(dp(8), dp(12), dp(8), dp(12))
+        }
+        filterSection.addView(loadingView)
+        val appList = ListView(this).apply {
+            adapter = appAdapter
+            divider = null
+        }
+        filterSection.addView(appList, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(280)))
+        root.addView(filterSection)
 
         fun renderApps() {
             clearBtn.text = "Clear (${draftSelected.size})"
-            appListContainer.removeAllViews()
-            if (allApps.isEmpty()) {
-                appListContainer.addView(TextView(this).apply {
-                    text = "Loading installed apps..."
-                    setTextColor(TEXT_SECONDARY)
-                    setPadding(dp(8), dp(12), dp(8), dp(12))
-                })
-                return
-            }
+            loadingView.visibility = if (allApps.isEmpty()) View.VISIBLE else View.GONE
             val q = query.trim().lowercase()
             currentFiltered = allApps
                 .filter { app ->
@@ -1028,19 +1045,7 @@ class MainActivity : Activity() {
                         .thenBy { it.searchKey }
                 )
 
-            for (app in currentFiltered.take(150)) {
-                val cb = CheckBox(this).apply {
-                    text = "${app.label}\n${app.packageName}"
-                    textSize = 12.5f
-                    setTextColor(TEXT_PRIMARY)
-                    isChecked = draftSelected.contains(app.packageName)
-                    setOnCheckedChangeListener { _, checked ->
-                        if (checked) draftSelected.add(app.packageName) else draftSelected.remove(app.packageName)
-                        clearBtn.text = "Clear (${draftSelected.size})"
-                    }
-                }
-                appListContainer.addView(cb)
-            }
+            appAdapter.notifyDataSetChanged()
         }
 
         radioGroup.setOnCheckedChangeListener { group, checkedId ->

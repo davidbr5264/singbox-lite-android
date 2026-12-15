@@ -41,7 +41,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/libs/libbox.aar
-          key: libbox-${{ steps.singbox.outputs.tag }}-${{ hashFiles('.github/workflows/build-apk.yml') }}
+          key: libbox-${{ steps.singbox.outputs.tag }}-${{ hashFiles('.github/workflows/build-apk.yml', 'libbox-patch/*') }}
 
       - name: Build libbox.aar from upstream sing-box
         if: steps.libbox.outputs.cache-hit != 'true'
@@ -55,13 +55,19 @@ jobs:
           echo "Building sing-box $LATEST_TAG"
           git clone --depth 1 --branch "$LATEST_TAG" https://github.com/SagerNet/sing-box.git /tmp/sing-box
           cd /tmp/sing-box
+          # Register only the protocols the app can generate, set the GC target, and send only
+          # warnings and errors to the app. The grep fails the build if upstream moved that line.
+          cp "$GITHUB_WORKSPACE/libbox-patch/registry.go" include/registry.go
+          cp "$GITHUB_WORKSPACE/libbox-patch/tuning.go" experimental/libbox/zz_tuning.go
+          sed -i 's/^\tif s\.debug {$/\tif s.debug \&\& level <= log.LevelWarn {/' daemon/started_service.go
+          grep -q 's.debug && level <= log.LevelWarn' daemon/started_service.go
           VERSION="${LATEST_TAG#v}"
           # Install the gomobile/gobind versions this sing-box release is built with, not their HEAD.
           make lib_install
           export PATH="$(go env GOPATH)/bin:$PATH"
           gomobile init
           mkdir -p "${{ github.workspace }}/app/libs"
-          gomobile bind -v             -androidapi 26             -javapkg=io.nekohasekai             -target=android/arm,android/arm64             -trimpath             -ldflags="-X github.com/sagernet/sing-box/constant.Version=$VERSION -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="             -tags="with_quic,with_utls,badlinkname,tfogo_checklinkname0"             -o "${{ github.workspace }}/app/libs/libbox.aar"             ./experimental/libbox
+          gomobile bind -v             -androidapi 26             -javapkg=io.nekohasekai             -target=android/arm,android/arm64             -trimpath             -ldflags="-X github.com/sagernet/sing-box/constant.Version=$VERSION -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="             -tags="with_quic,with_utls,with_low_memory,badlinkname,tfogo_checklinkname0"             -o "${{ github.workspace }}/app/libs/libbox.aar"             ./experimental/libbox
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

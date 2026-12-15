@@ -23,7 +23,6 @@ import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.service.quicksettings.TileService
-import android.system.Os
 import android.system.OsConstants
 import com.example.singboxlite.MainActivity
 import com.example.singboxlite.R
@@ -62,6 +61,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val NOTIFICATION_ID = 1
         private const val DNS_TIMEOUT_SECONDS = 10L
         private const val RCODE_SERVFAIL = 2
+        private const val CORE_MEMORY_LIMIT_BYTES = 60L * 1024 * 1024 // 48 MiB soft limit
         private val ansiRegex = Regex("\u001B\\[[0-9;]*m")
         private val importantLevels = listOf("WARN", "ERROR", "FATAL", "PANIC")
 
@@ -283,24 +283,22 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
             if (sessionGeneration.get() != gen || isDestroying.get()) return
 
-            runCatching {
-                Os.setenv("GOGC", "25", true)
-                Os.setenv("GOMEMLIMIT", "48MiB", true)
-                Os.setenv("GOMAXPROCS", "2", true)
-                Os.setenv("GODEBUG", "madvdontneed=1", true)
+            val setup = SetupOptions().apply {
+                basePath = filesDir.absolutePath
+                workingPath = filesDir.absolutePath
+                tempPath = cacheDir.absolutePath
+                fixAndroidStack = true
+                // Required for core logs: without it libbox never calls writeDebugMessage().
+                debug = true
             }
-            Libbox.setup(
-                SetupOptions().apply {
-                    basePath = filesDir.absolutePath
-                    workingPath = filesDir.absolutePath
-                    tempPath = cacheDir.absolutePath
-                    fixAndroidStack = true
-                    // Required for core logs: without it libbox never calls writeDebugMessage().
-                    debug = true
-                }
-            )
+            Libbox.setup(setup)
             val server = Libbox.newCommandServer(this, this)
             localServer = server
+            // Go heap soft limit (libbox applies 4/5 of this value). Set only after the command server
+            // exists, so that libbox does not also start its polling OOM-killer service.
+            setup.oomKillerEnabled = true
+            setup.oomMemoryLimit = CORE_MEMORY_LIMIT_BYTES
+            Libbox.reloadSetupOptions(setup)
             server.start()
             server.startOrReloadService(configJson, OverrideOptions())
 
@@ -316,7 +314,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             commandServer = server
             setRunningState(true)
             val activeLabel = selectedNode ?: "Auto"
-            appendLog("INFO: Tunnel active ($activeLabel | 48MiB soft cap | TUN 1400 MTU).")
+            appendLog("INFO: Tunnel active ($activeLabel | 48 MiB soft limit | TUN 1400 MTU).")
             updateNotification("Connected ($activeLabel)")
         } catch (e: Exception) {
             if (commandServer == null && localServer != null) {
