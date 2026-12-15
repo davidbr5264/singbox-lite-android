@@ -28,6 +28,12 @@ object SecureStorage {
     private const val KEY_PER_APP_PACKAGES = "per_app_packages"
     private const val KEY_BYPASS_DOMAINS = "bypass_domains"
 
+    private const val KEY_LAN_ENABLED = "lan_share_enabled"
+    private const val KEY_LAN_PORT = "lan_share_port"
+    private const val KEY_LAN_AUTH = "lan_share_auth"
+    private const val KEY_LAN_USER = "lan_share_user"
+    private const val KEY_LAN_PASSWORD = "enc_lan_share_password"
+
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val IV_LENGTH_BYTES = 12
@@ -141,6 +147,41 @@ object SecureStorage {
         }
     }
 
+    private fun decrypt(encoded: String): String {
+        val combined = Base64.decode(encoded, Base64.NO_WRAP)
+        if (combined.size <= IV_LENGTH_BYTES) return ""
+        val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+            init(
+                Cipher.DECRYPT_MODE,
+                getOrCreateKey(),
+                GCMParameterSpec(TAG_LENGTH_BITS, combined, 0, IV_LENGTH_BYTES)
+            )
+        }
+        return String(cipher.doFinal(combined, IV_LENGTH_BYTES, combined.size - IV_LENGTH_BYTES), Charsets.UTF_8)
+    }
+
+    fun getLanShare(context: Context): LanShare = withStateLock(context) { obj ->
+        LanShare(
+            enabled = obj.optBoolean(KEY_LAN_ENABLED, false),
+            port = obj.optInt(KEY_LAN_PORT, LanShare.DEFAULT_PORT),
+            requireAuth = obj.optBoolean(KEY_LAN_AUTH, true),
+            username = obj.optString(KEY_LAN_USER, LanShare.DEFAULT_USER),
+            // Unreadable (lost Keystore key) becomes empty, which fails closed when auth is required.
+            password = runCatching { decrypt(obj.optString(KEY_LAN_PASSWORD, "")) }.getOrDefault("")
+        )
+    }
+
+    fun setLanShare(context: Context, share: LanShare) {
+        val password = Base64.encodeToString(encryptBytes(share.password.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        updateState(context) { obj ->
+            obj.put(KEY_LAN_ENABLED, share.enabled)
+            obj.put(KEY_LAN_PORT, share.port)
+            obj.put(KEY_LAN_AUTH, share.requireAuth)
+            obj.put(KEY_LAN_USER, share.username)
+            obj.put(KEY_LAN_PASSWORD, password)
+        }
+    }
+
     fun saveLinks(context: Context, rawLinks: String) {
         val trimmed = rawLinks.trim()
         if (trimmed.isEmpty()) {
@@ -178,18 +219,7 @@ object SecureStorage {
         val encoded = obj.optString(KEY_ENCRYPTED_LINKS, "")
         if (encoded.isBlank()) return@withStateLock ""
 
-        runCatching {
-            val combined = Base64.decode(encoded, Base64.NO_WRAP)
-            if (combined.size <= IV_LENGTH_BYTES) return@withStateLock ""
-            val cipher = Cipher.getInstance(TRANSFORMATION).apply {
-                init(
-                    Cipher.DECRYPT_MODE,
-                    getOrCreateKey(),
-                    GCMParameterSpec(TAG_LENGTH_BITS, combined, 0, IV_LENGTH_BYTES)
-                )
-            }
-            String(cipher.doFinal(combined, IV_LENGTH_BYTES, combined.size - IV_LENGTH_BYTES), Charsets.UTF_8)
-        }.getOrElse {
+        runCatching { decrypt(encoded) }.getOrElse {
             getOrCreateKey(forceRegenerate = true)
             obj.remove(KEY_ENCRYPTED_LINKS)
             obj.remove(LEGACY_PLAINTEXT_KEY)

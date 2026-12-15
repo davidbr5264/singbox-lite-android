@@ -161,21 +161,23 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun buildConfigForIntent(intent: Intent?): Pair<String, String?> {
+        val lanShare = SecureStorage.getLanShare(this)
         val rawLinks = SecureStorage.loadLinks(this)
         val defaultStrictTls = SecureStorage.isStrictTlsVerify(this)
         val strictTls = intent?.getBooleanExtra(EXTRA_STRICT_TLS, defaultStrictTls) ?: defaultStrictTls
         val selectedNode = intent?.getStringExtra(EXTRA_SELECTED_NODE)
             ?: SecureStorage.getSelectedNodeTag(this)
-        val json = ConfigGenerator.buildConfigFromInput(
+        val result = ConfigGenerator.buildConfigFromInput(
             rawInput = rawLinks,
             strictTlsVerify = strictTls,
             selectedNodeTag = selectedNode,
-            bypassDomains = SecureStorage.getBypassDomains(this)
+            bypassDomains = SecureStorage.getBypassDomains(this),
+            lanShare = lanShare
         )
         File(filesDir, "cache.db").delete() // DNS history written by earlier versions
-        val skipped = ConfigGenerator.countSkippedLinks(rawLinks, strictTls)
-        if (skipped > 0) appendLog("WARN: Skipped $skipped invalid or unsupported link(s).")
-        return json to selectedNode
+        if (result.skippedLinks > 0) appendLog("WARN: Skipped ${result.skippedLinks} invalid or unsupported link(s).")
+        if (lanShare.enabled && !lanShare.requireAuth) appendLog("WARN: LAN sharing has no password.")
+        return result.json to selectedNode
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -187,17 +189,17 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 pendingPerAppPackages = intent?.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
                 VpnStateBridge.clearLogs(this)
 
-                val (configJson, selectedNode) = runCatching { buildConfigForIntent(intent) }
-                    .getOrElse {
-                        appendLog("FATAL: ${it.message}")
-                        stopCore(asyncClose = false)
-                        return START_NOT_STICKY
-                    }
-
                 if (!coreExecutor.isShutdown) {
+                    // Keystore decryption and link parsing stay off the main thread.
                     coreExecutor.execute {
                         if (sessionGeneration.get() != gen || isDestroying.get()) return@execute
                         withStartupWakeLock("singbox:start") {
+                            val (configJson, selectedNode) = runCatching { buildConfigForIntent(intent) }
+                                .getOrElse {
+                                    appendLog("FATAL: ${it.message}")
+                                    if (sessionGeneration.get() == gen) stopCore(asyncClose = false)
+                                    return@withStartupWakeLock
+                                }
                             startCore(gen, configJson, selectedNode)
                         }
                     }
@@ -283,7 +285,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
             runCatching {
                 Os.setenv("GOGC", "25", true)
-                Os.setenv("GOMEMLIMIT", "24MiB", true)
+                Os.setenv("GOMEMLIMIT", "48MiB", true)
                 Os.setenv("GOMAXPROCS", "2", true)
                 Os.setenv("GODEBUG", "madvdontneed=1", true)
             }
@@ -314,9 +316,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             commandServer = server
             setRunningState(true)
             val activeLabel = selectedNode ?: "Auto"
-            appendLog("INFO: Tunnel active ($activeLabel | 24MiB cap | TUN 1400 MTU).")
+            appendLog("INFO: Tunnel active ($activeLabel | 48MiB soft cap | TUN 1400 MTU).")
             updateNotification("Connected ($activeLabel)")
-            System.gc()
         } catch (e: Exception) {
             if (commandServer == null && localServer != null) {
                 runCatching { localServer.closeService() }
@@ -401,6 +402,13 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), pfx)) }
                 }
             }
+        }
+
+        // Replies to LAN proxy clients must leave by Wi-Fi / hotspot, not loop into the TUN. The core
+        // already sends private destinations direct. 172.16/12 stays: the TUN's own subnet is inside it.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && SecureStorage.getLanShare(this).enabled) {
+            builder.excludeRoute(IpPrefix(InetAddress.getByName("10.0.0.0"), 8))
+            builder.excludeRoute(IpPrefix(InetAddress.getByName("192.168.0.0"), 16))
         }
 
         applyPerAppRouting(builder)
@@ -769,13 +777,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun updateNotification(status: String) {
         if (status == lastNotificationStatus) return
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(status))
-    }
-
-    override fun onTrimMemory(level: Int) {
-        super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_BACKGROUND) {
-            System.gc()
-        }
     }
 
     override fun onRevoke() {

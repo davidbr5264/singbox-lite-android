@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:colorAccent">#2F5D8A</item>
-        <item name="android:windowBackground">@android:color/white</item>
-        <item name="android:statusBarColor">@android:color/white</item>
-        <item name="android:windowLightStatusBar">true</item>
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#6EA8E0</item>
+        <item name="android:colorBackground">#0F1115</item>
+        <item name="android:colorBackgroundFloating">#181B21</item>
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:statusBarColor">#181B21</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

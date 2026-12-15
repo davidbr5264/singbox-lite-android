@@ -3,6 +3,8 @@ package com.example.singboxlite
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -41,6 +43,7 @@ import android.widget.TextView
 import com.example.singboxlite.config.BypassDomains
 import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.InstalledAppInfo
+import com.example.singboxlite.config.LanShare
 import com.example.singboxlite.config.NodeSummary
 import com.example.singboxlite.config.PerAppMode
 import com.example.singboxlite.config.PerAppPrefs
@@ -50,11 +53,12 @@ import com.example.singboxlite.vpn.VpnStateBridge
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.Semaphore
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
 
@@ -64,22 +68,23 @@ class MainActivity : Activity() {
         private const val LOG_POLL_MS = 2000L
         private const val PARSE_DEBOUNCE_MS = 250L
 
-        private const val BG_DARK = 0xFFF5F6F7.toInt()
-        private const val SURFACE_DARK = 0xFFFFFFFF.toInt()
-        private const val SELECTED_BG = 0xFFEAF0F6.toInt()
-        private const val BORDER_MUTED = 0xFFDDE1E6.toInt()
-        private const val ACCENT_BLUE = 0xFF2F5D8A.toInt()
-        private const val TEXT_PRIMARY = 0xFF1F2328.toInt()
-        private const val TEXT_SECONDARY = 0xFF667079.toInt()
-        private const val ERROR_RED = 0xFFB3403A.toInt()
-        private const val PING_GREEN = 0xFF3C7A57.toInt()
-        private const val PING_AMBER = 0xFF8A6D1F.toInt()
+        private const val BG = 0xFF0F1115.toInt()
+        private const val SURFACE = 0xFF181B21.toInt()
+        private const val SELECTED_BG = 0xFF1C2836.toInt()
+        private const val BORDER_MUTED = 0xFF2C313A.toInt()
+        private const val ACCENT_BLUE = 0xFF6EA8E0.toInt()
+        private const val TEXT_PRIMARY = 0xFFE6E8EB.toInt()
+        private const val TEXT_SECONDARY = 0xFF969EA8.toInt()
+        private const val ERROR_RED = 0xFFE5736D.toInt()
+        private const val PING_GREEN = 0xFF6FBF8F.toInt()
+        private const val PING_AMBER = 0xFFD6B25E.toInt()
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(7) { r ->
+    // Up to six parallel pings; idle threads exit instead of living as long as the Activity.
+    private val ioExecutor: ExecutorService = ThreadPoolExecutor(6, 6, 10L, TimeUnit.SECONDS, LinkedBlockingQueue()) { r ->
         Thread(r, "sb-ui-io").apply { isDaemon = true }
-    }
+    }.apply { allowCoreThreadTimeOut(true) }
     private val destroyed = AtomicBoolean(false)
     private var isResumed = false
     private var lastLogStamp: Long = -1L
@@ -94,6 +99,7 @@ class MainActivity : Activity() {
     private var selectedPackages: Set<String> = emptySet()
     private var bypassDomains: List<String> = emptyList()
     private var isRunning: Boolean = false
+    private var lanShare = LanShare()
     private var parsedNodes: List<NodeSummary> = emptyList()
     private val latencyMap = mutableMapOf<String, Int>()
     private var isPingingAll: Boolean = false
@@ -104,6 +110,7 @@ class MainActivity : Activity() {
     private lateinit var connectBtn: Button
     private lateinit var perAppBtn: Button
     private lateinit var bypassBtn: Button
+    private lateinit var lanBtn: Button
     private lateinit var nodesHeaderRow: LinearLayout
     private lateinit var nodesTitleView: TextView
     private lateinit var pingAllBtn: Button
@@ -113,7 +120,6 @@ class MainActivity : Activity() {
     private val parseRunnable = Runnable {
         if (!destroyed.get()) {
             reparseNodes(initial = false)
-            persistLinksIfDirty()
         }
     }
 
@@ -141,9 +147,7 @@ class MainActivity : Activity() {
             WindowManager.LayoutParams.FLAG_SECURE
         )
         @Suppress("DEPRECATION")
-        window.statusBarColor = BG_DARK
-        @Suppress("DEPRECATION")
-        window.navigationBarColor = BG_DARK
+        window.navigationBarColor = SURFACE
 
         shareInput = SecureStorage.loadLinks(this)
         strictTlsVerify = SecureStorage.isStrictTlsVerify(this)
@@ -151,6 +155,7 @@ class MainActivity : Activity() {
         perAppMode = PerAppPrefs.getMode(this)
         selectedPackages = PerAppPrefs.getSelectedPackages(this)
         bypassDomains = SecureStorage.getBypassDomains(this)
+        lanShare = SecureStorage.getLanShare(this)
         isRunning = VpnStateBridge.isRunning(this)
 
         setContentView(buildRootView())
@@ -244,10 +249,10 @@ class MainActivity : Activity() {
 
     private fun buildRootView(): View {
         @Suppress("DEPRECATION")
-        window.statusBarColor = SURFACE_DARK
+        window.statusBarColor = SURFACE
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(BG_DARK)
+            setBackgroundColor(SURFACE)
         }
         root.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -262,14 +267,14 @@ class MainActivity : Activity() {
         }
 
         // App bar with live status
-        val bar = column(SURFACE_DARK)
+        val bar = column(SURFACE)
         bar.addView(label("sing-box Lite", 20f, TEXT_PRIMARY).apply { setTypeface(null, Typeface.BOLD) })
         statusView = label("", 12.5f, TEXT_SECONDARY)
         bar.addView(statusView)
         root.addView(bar)
 
         // Home
-        val home = column(BG_DARK)
+        val home = column(BG)
         linkInput = EditText(this).apply {
             hint = "Paste share links or a Base64 subscription"
             setHintTextColor(TEXT_SECONDARY)
@@ -279,7 +284,7 @@ class MainActivity : Activity() {
             maxLines = 6
             gravity = Gravity.TOP or Gravity.START
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            background = roundedBox(SURFACE_DARK, BORDER_MUTED, radiusDp = 6)
+            background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 6)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             setText(shareInput)
             addTextChangedListener(object : TextWatcher {
@@ -310,14 +315,17 @@ class MainActivity : Activity() {
         }
         perAppBtn = row("Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}") { showPerAppDialog() }
         bypassBtn = row("Bypass Domains (${bypassDomains.size})") { showBypassDomainsDialog() }
+        lanBtn = row(lanSummary()) { showLanShareDialog() }
         val group = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBox(SURFACE_DARK, BORDER_MUTED, radiusDp = 10)
+            background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 10)
             addView(strictTlsSwitch)
             addView(divider())
             addView(perAppBtn)
             addView(divider())
             addView(bypassBtn)
+            addView(divider())
+            addView(lanBtn)
         }
         home.addView(group, marginParams(top = 12))
         home.addView(flatButton("Wipe saved links and logs") {
@@ -332,7 +340,7 @@ class MainActivity : Activity() {
         }.apply { setTextColor(ERROR_RED) }, marginParams(top = 8))
 
         // Servers
-        val servers = column(BG_DARK)
+        val servers = column(BG)
         val emptyNodes = label("No servers yet. Paste a link on the Home tab.", 13f, TEXT_SECONDARY)
         servers.addView(emptyNodes)
         nodesHeaderRow = LinearLayout(this).apply {
@@ -348,7 +356,7 @@ class MainActivity : Activity() {
         servers.addView(nodesContainer)
 
         // Log
-        val log = column(BG_DARK)
+        val log = column(BG)
         log.addView(flatButton("Clear log") { clearLog() }.apply { gravity = Gravity.END })
         logsView = label("", 11.5f, TEXT_SECONDARY).apply {
             typeface = Typeface.MONOSPACE
@@ -357,9 +365,12 @@ class MainActivity : Activity() {
         log.addView(logsView)
 
         val pages = listOf(home, servers, log).map { page ->
-            ScrollView(this).apply { addView(page) }
+            ScrollView(this).apply {
+                setBackgroundColor(BG)
+                addView(page)
+            }
         }
-        val tabs = LinearLayout(this).apply { setBackgroundColor(SURFACE_DARK) }
+        val tabs = LinearLayout(this).apply { setBackgroundColor(SURFACE) }
         val tabButtons = mutableListOf<Button>()
         fun showTab(index: Int) {
             pages.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.GONE }
@@ -451,12 +462,19 @@ class MainActivity : Activity() {
     }
 
     private fun updateConnectionUi() {
-        statusView.text = if (isRunning) "● Connected" else "○ Disconnected"
+        val sharedAt = if (isRunning && lanShare.enabled) {
+            LanShare.localAddresses().joinToString { "$it:${lanShare.port}" }
+        } else ""
+        statusView.text = when {
+            !isRunning -> "○ Disconnected"
+            sharedAt.isEmpty() -> "● Connected"
+            else -> "● Connected · LAN $sharedAt"
+        }
         statusView.setTextColor(if (isRunning) PING_GREEN else TEXT_SECONDARY)
         connectBtn.text = if (isRunning) "Disconnect" else "Connect"
         val color = if (isRunning) TEXT_PRIMARY else ACCENT_BLUE
         connectBtn.background = roundedBox(color, color, radiusDp = 6)
-        connectBtn.setTextColor(SURFACE_DARK)
+        connectBtn.setTextColor(SURFACE)
     }
 
     private fun reparseNodes(initial: Boolean) {
@@ -492,7 +510,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = roundedBox(
-                    fillColor = if (autoSelected) SELECTED_BG else SURFACE_DARK,
+                    fillColor = if (autoSelected) SELECTED_BG else SURFACE,
                     strokeColor = if (autoSelected) ACCENT_BLUE else BORDER_MUTED,
                     strokeDp = if (autoSelected) 2 else 1
                 )
@@ -548,7 +566,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = roundedBox(
-                    fillColor = if (isSelected) SELECTED_BG else SURFACE_DARK,
+                    fillColor = if (isSelected) SELECTED_BG else SURFACE,
                     strokeColor = if (isSelected) ACCENT_BLUE else BORDER_MUTED,
                     strokeDp = if (isSelected) 2 else 1
                 )
@@ -562,7 +580,7 @@ class MainActivity : Activity() {
                     setTextColor(ACCENT_BLUE)
                     textSize = 11f
                     setTypeface(null, Typeface.BOLD)
-                    background = roundedBox(0xFFEEF0F3.toInt(), ACCENT_BLUE, strokeDp = 1, radiusDp = 6)
+                    background = roundedBox(BG, ACCENT_BLUE, strokeDp = 1, radiusDp = 6)
                     setPadding(dp(6), dp(2), dp(6), dp(2))
                 })
 
@@ -666,28 +684,16 @@ class MainActivity : Activity() {
         isPingingAll = true
         renderNodeList()
 
-        ioExecutor.execute {
-            val latch = CountDownLatch(snapshot.size)
-            val permits = Semaphore(6)
-            val results = ConcurrentHashMap<String, Int>()
-            for (node in snapshot) {
-                val key = latencyKey(node)
-                ioExecutor.execute {
-                    permits.acquireUninterruptibly()
-                    try {
-                        results[key] = measureTcpPingMs(node.server, node.port)
-                    } finally {
-                        permits.release()
-                        latch.countDown()
-                    }
-                }
-            }
-            runCatching { latch.await() }
-            if (!destroyed.get()) {
+        val results = ConcurrentHashMap<String, Int>()
+        val remaining = AtomicInteger(snapshot.size)
+        for (node in snapshot) {
+            ioExecutor.execute {
+                results[latencyKey(node)] = measureTcpPingMs(node.server, node.port)
+                if (remaining.decrementAndGet() > 0 || destroyed.get()) return@execute
                 mainHandler.post {
                     latencyMap.putAll(results)
-                    parsedNodes = parsedNodes.sortedBy { node ->
-                        val ms = latencyMap[latencyKey(node)]
+                    parsedNodes = parsedNodes.sortedBy {
+                        val ms = latencyMap[latencyKey(it)]
                         when {
                             ms == null -> Int.MAX_VALUE - 1
                             ms < 0 -> Int.MAX_VALUE
@@ -743,7 +749,7 @@ class MainActivity : Activity() {
             gravity = Gravity.TOP or Gravity.START
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            background = roundedBox(SURFACE_DARK, BORDER_MUTED)
+            background = roundedBox(SURFACE, BORDER_MUTED)
             setPadding(dp(10), dp(8), dp(10), dp(8))
             setText(bypassDomains.joinToString("\n"))
         }
@@ -783,6 +789,115 @@ class MainActivity : Activity() {
             val shown = result.invalid.take(3).joinToString(", ")
             setBanner("Saved ${bypassDomains.size}; ignored ${result.invalid.size} invalid: $shown", isError = true)
         }
+    }
+
+    private fun lanSummary(): String =
+        "LAN Sharing: " + if (lanShare.enabled) "On (port ${lanShare.port})" else "Off"
+
+    private fun showLanShareDialog() {
+        fun field(value: String, hintText: String, type: Int) = EditText(this).apply {
+            setText(value)
+            hint = hintText
+            setHintTextColor(TEXT_SECONDARY)
+            setTextColor(TEXT_PRIMARY)
+            textSize = 14f
+            inputType = type
+            isSingleLine = true
+            background = roundedBox(BG, BORDER_MUTED)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        val enable = Switch(this).apply {
+            text = "Share VPN with LAN devices"
+            setTextColor(TEXT_PRIMARY)
+            isChecked = lanShare.enabled
+        }
+        val port = field(lanShare.port.toString(), "Port", InputType.TYPE_CLASS_NUMBER)
+        val auth = CheckBox(this).apply {
+            text = "Require password"
+            setTextColor(TEXT_PRIMARY)
+            isChecked = lanShare.requireAuth
+        }
+        val user = field(lanShare.username, "Username",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+        // Shown in clear: it has to be typed into the other device (and the window blocks screenshots).
+        val password = field(lanShare.password.ifEmpty { LanShare.randomPassword() }, "Password",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+        fun showCredentials(show: Boolean) {
+            user.visibility = if (show) View.VISIBLE else View.GONE
+            password.visibility = user.visibility
+        }
+        showCredentials(lanShare.requireAuth)
+        auth.setOnCheckedChangeListener { _, checked -> showCredentials(checked) }
+
+        val addresses = LanShare.localAddresses()
+        val info = label(
+            "Set the other device's HTTP or SOCKS5 proxy to this phone's address and the port above. " +
+                "Only apps that use that proxy go through the VPN.\n\n" +
+                if (addresses.isEmpty()) "No LAN address yet: join Wi-Fi or turn on the hotspot."
+                else "This phone: ${addresses.joinToString()}",
+            12f, TEXT_SECONDARY
+        )
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+            addView(enable)
+            addView(port, marginParams(top = 10))
+            addView(auth, marginParams(top = 6))
+            addView(user, marginParams(top = 6))
+            addView(password, marginParams(top = 6))
+            addView(info, marginParams(top = 10))
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("LAN Sharing")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save", null)
+        if (addresses.isNotEmpty()) {
+            builder.setNeutralButton("Copy address") { _, _ ->
+                getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText("proxy", "${addresses[0]}:${lanShare.port}"))
+            }
+        }
+        val dialog = builder.create()
+        dialog.show()
+        // Replaced after show() so that invalid input keeps the dialog open.
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val portNumber = port.text.toString().toIntOrNull()
+            val name = user.text.toString().trim()
+            val secret = password.text.toString().trim()
+            when {
+                portNumber == null || portNumber !in LanShare.PORT_RANGE ->
+                    port.error = "Use ${LanShare.PORT_RANGE.first}-${LanShare.PORT_RANGE.last}"
+                auth.isChecked && name.isEmpty() -> user.error = "Required"
+                auth.isChecked && secret.isEmpty() -> password.error = "Required"
+                else -> {
+                    saveLanShare(LanShare(enable.isChecked, portNumber, auth.isChecked, name, secret))
+                    dialog.dismiss()
+                }
+            }
+        }
+    }
+
+    private fun saveLanShare(share: LanShare) {
+        val saved = runCatching { SecureStorage.setLanShare(this, share) }.isSuccess
+        if (!saved) {
+            setBanner("Could not save LAN sharing settings.", isError = true)
+            return
+        }
+        lanShare = share
+        lanBtn.text = lanSummary()
+        if (isRunning && shareInput.isNotBlank()) {
+            persistLinksIfDirty()
+            startService(BoxVpnService.reloadIntent(this, strictTlsVerify, selectedNodeTag))
+        }
+        updateConnectionUi()
+        val open = share.enabled && !share.requireAuth
+        setBanner(
+            if (open) "Saved. Anyone on this network can use your VPN." else "LAN sharing saved.",
+            isError = open
+        )
     }
 
     private fun refreshLogs() {
@@ -848,7 +963,7 @@ class MainActivity : Activity() {
             setTextColor(TEXT_PRIMARY)
             textSize = 13f
             isSingleLine = true
-            background = roundedBox(SURFACE_DARK, BORDER_MUTED)
+            background = roundedBox(SURFACE, BORDER_MUTED)
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         filterSection.addView(searchBox)
@@ -906,11 +1021,11 @@ class MainActivity : Activity() {
             currentFiltered = allApps
                 .filter { app ->
                     (showSystem || !app.isSystemApp || draftSelected.contains(app.packageName)) &&
-                        (q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q))
+                        (q.isEmpty() || app.searchKey.contains(q))
                 }
                 .sortedWith(
                     compareByDescending<InstalledAppInfo> { draftSelected.contains(it.packageName) }
-                        .thenBy { it.label.lowercase() }
+                        .thenBy { it.searchKey }
                 )
 
             for (app in currentFiltered.take(150)) {
@@ -936,12 +1051,14 @@ class MainActivity : Activity() {
             if (draftMode != PerAppMode.ALL) renderApps()
         }
 
+        val renderRunnable = Runnable { renderApps() }
         searchBox.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 query = s?.toString().orEmpty()
-                renderApps()
+                mainHandler.removeCallbacks(renderRunnable)
+                mainHandler.postDelayed(renderRunnable, PARSE_DEBOUNCE_MS)
             }
         })
 

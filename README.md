@@ -12,5 +12,6 @@ Minimalist, lightweight Android VPN client powered by `sing-box` (`libbox`), fea
 ## Features
 - **Proxy Bypass Domains:** Listed domains (and their subdomains) connect directly and resolve through the local network's DNS. Matching uses the TLS SNI / HTTP Host / QUIC server name.
 - **Per-App Proxy Routing:** Route all apps, proxy only selected apps (Include mode), or bypass selected apps (Exclude mode) via Android `VpnService`.
+- **LAN Sharing:** Optional HTTP + SOCKS5 proxy (default port 2080, password protected) for other devices on the same Wi-Fi, hotspot or USB tether. Set it as their proxy; apps that ignore proxy settings are not covered. SOCKS5 UDP may not work while the VPN is up.
 - **Quick Settings Status Bar Tile:** Add **sing-box VPN** next to Wi-Fi, Bluetooth, and Airplane mode to toggle the tunnel from anywhere.
 - **Share Link & Subscription Parser:** Supports `vless://`, `hy2://`, `tuic://`, `trojan://`, `ss://`, `anytls://`, and Base64 subscription payloads.

@@ -20,7 +20,10 @@ data class InstalledAppInfo(
     val label: String,
     val packageName: String,
     val isSystemApp: Boolean
-)
+) {
+    /** Lower-cased once, so that searching does not redo it on every keystroke. */
+    val searchKey: String = "$label\n$packageName".lowercase()
+}
 
 object PerAppPrefs {
     fun getMode(context: Context): PerAppMode =
@@ -61,6 +64,6 @@ object PerAppPrefs {
                     isSystemApp = isSystem
                 )
             }
-            .sortedWith(compareBy({ it.label.lowercase() }, { it.packageName }))
+            .sortedBy { it.searchKey }
     }
 }

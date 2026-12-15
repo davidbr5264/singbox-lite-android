@@ -25,8 +25,7 @@ class BoxTileService : TileService() {
             return
         }
 
-        val savedLinks = SecureStorage.loadLinks(this)
-        if (savedLinks.isEmpty() || VpnService.prepare(this) != null) {
+        if (!SecureStorage.hasSavedLinks(this) || VpnService.prepare(this) != null) {
             openMainActivity()
             return
         }

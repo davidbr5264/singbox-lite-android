@@ -13,6 +13,8 @@ data class NodeSummary(
     val port: Int
 )
 
+data class BuildResult(val json: String, val skippedLinks: Int)
+
 private data class ParsedNode(
     val summary: NodeSummary,
     val outbound: JSONObject,
@@ -48,17 +50,15 @@ object ConfigGenerator {
     fun extractNodeSummaries(rawInput: String, strictTlsVerify: Boolean = true): List<NodeSummary> =
         parseAllNodes(rawInput, strictTlsVerify).map { it.summary }
 
-    /** Links that are malformed or use features sing-box does not support, and are therefore left out. */
-    fun countSkippedLinks(rawInput: String, strictTlsVerify: Boolean): Int =
-        decodeInputLines(rawInput).size - parseAllNodes(rawInput, strictTlsVerify).size
-
     fun buildConfigFromInput(
         rawInput: String,
         strictTlsVerify: Boolean = true,
         selectedNodeTag: String? = null,
-        bypassDomains: List<String> = emptyList()
-    ): String {
-        val parsedNodes = parseAllNodes(rawInput, strictTlsVerify)
+        bypassDomains: List<String> = emptyList(),
+        lanShare: LanShare = LanShare()
+    ): BuildResult {
+        val lines = decodeInputLines(rawInput)
+        val parsedNodes = parseLines(lines, strictTlsVerify)
         require(parsedNodes.isNotEmpty()) {
             "No valid vless, hy2, tuic, trojan, ss, or anytls links found."
         }
@@ -92,6 +92,7 @@ object ConfigGenerator {
                     put("auto_route", true)
                     put("udp_timeout", "45s")
                 })
+                if (lanShare.enabled) put(buildLanInbound(lanShare))
             })
 
             put("outbounds", JSONArray().apply {
@@ -131,10 +132,30 @@ object ConfigGenerator {
                 })
             })
 
-            put("route", buildRouteSection(bypassDomains))
+            put("route", buildRouteSection(bypassDomains, lanShare.enabled))
         }
 
-        return rootConfig.toString()
+        return BuildResult(rootConfig.toString(), lines.size - parsedNodes.size)
+    }
+
+    // "mixed" serves HTTP and SOCKS5 on one port.
+    private fun buildLanInbound(share: LanShare): JSONObject = JSONObject().apply {
+        put("type", "mixed")
+        put("tag", "lan")
+        put("listen", "0.0.0.0")
+        put("listen_port", share.port)
+        if (share.requireAuth) {
+            // An empty user list would mean "no authentication" to sing-box.
+            require(share.username.isNotEmpty() && share.password.isNotEmpty()) {
+                "LAN sharing needs a username and password."
+            }
+            put("users", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("username", share.username)
+                    put("password", share.password)
+                })
+            })
+        }
     }
 
     private fun buildDnsSection(proxyDomains: Set<String>, bypassDomains: List<String>): JSONObject = JSONObject().apply {
@@ -235,7 +256,7 @@ object ConfigGenerator {
         if (suffix.isNotEmpty()) rule.put("domain_suffix", JSONArray().apply { suffix.forEach { put(it) } })
     }
 
-    private fun buildRouteSection(bypassDomains: List<String>): JSONObject = JSONObject().apply {
+    private fun buildRouteSection(bypassDomains: List<String>, lanShare: Boolean): JSONObject = JSONObject().apply {
         put("default_domain_resolver", JSONObject().apply {
             put("server", "local_dns")
         })
@@ -248,6 +269,32 @@ object ConfigGenerator {
                 put("action", "reject")
                 put("method", "drop")
             })
+            // The LAN proxy listens on every interface, so refuse clients that are not on a private network
+            // and requests aimed at this phone's own loopback services.
+            if (lanShare) {
+                put(JSONObject().apply {
+                    put("type", "logical")
+                    put("mode", "and")
+                    put("rules", JSONArray().apply {
+                        put(JSONObject().apply { put("inbound", JSONArray().apply { put("lan") }) })
+                        put(JSONObject().apply {
+                            put("source_ip_cidr", JSONArray().apply {
+                                put("10.0.0.0/8")
+                                put("172.16.0.0/12")
+                                put("192.168.0.0/16")
+                                put("127.0.0.0/8")
+                            })
+                            put("invert", true)
+                        })
+                    })
+                    put("action", "reject")
+                })
+                put(JSONObject().apply {
+                    put("inbound", JSONArray().apply { put("lan") })
+                    put("ip_cidr", JSONArray().apply { put("127.0.0.0/8") })
+                    put("action", "reject")
+                })
+            }
             // 2. Sniff protocols & hijack plain DNS to sing-box DNS engine before any IPv6/UDP reject rules
             put(JSONObject().apply { put("action", "sniff") })
             put(JSONObject().apply {
@@ -368,7 +415,10 @@ object ConfigGenerator {
     }
 
     private fun parseAllNodes(rawInput: String, strictTlsVerify: Boolean): List<ParsedNode> =
-        decodeInputLines(rawInput).mapIndexedNotNull { idx, link ->
+        parseLines(decodeInputLines(rawInput), strictTlsVerify)
+
+    private fun parseLines(lines: List<String>, strictTlsVerify: Boolean): List<ParsedNode> =
+        lines.mapIndexedNotNull { idx, link ->
             parseSingleNode(link, idx + 1, strictTlsVerify)
         }
 
