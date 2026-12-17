@@ -10,7 +10,10 @@ data class NodeSummary(
     val displayName: String,
     val protocol: String,
     val server: String,
-    val port: Int
+    val port: Int,
+    // The standard sing-box AnyTLS outbound does not expose a UDP network option in the
+    // version used by this app. Do not let latency-only Auto selection prefer it for calls.
+    val supportsUdp: Boolean = true
 )
 
 data class BuildResult(val json: String, val skippedLinks: Int)
@@ -65,6 +68,9 @@ object ConfigGenerator {
         // A pinned node is the only one loaded: urltest would otherwise probe every node at each start.
         // Choosing another node (or Auto) rebuilds the config and reloads the core.
         val parsedNodes = allNodes.firstOrNull { it.summary.tag == selectedNodeTag }?.let(::listOf) ?: allNodes
+        // HTTP latency probes do not test UDP. Prefer UDP-capable nodes in Auto so a fast AnyTLS
+        // endpoint cannot silently win while breaking WebRTC/voice media. Manual selection remains.
+        val autoNodes = parsedNodes.filter { it.summary.supportsUdp }.ifEmpty { parsedNodes }
 
         val proxyDomains = parsedNodes.mapNotNullTo(linkedSetOf()) { it.domainHost }
         val rootConfig = JSONObject().apply {
@@ -116,7 +122,9 @@ object ConfigGenerator {
                     put(JSONObject().apply {
                         put("type", "urltest")
                         put("tag", "auto")
-                        put("outbounds", JSONArray().apply { nodeTags.forEach { put(it) } })
+                        put("outbounds", JSONArray().apply {
+                            autoNodes.forEach { put(it.summary.tag) }
+                        })
                         put("url", "https://cp.cloudflare.com/generate_204")
                         put("interval", "10m")
                         put("idle_timeout", "30m")
@@ -320,8 +328,9 @@ object ConfigGenerator {
                     put("outbound", "direct")
                 })
             }
-            // 4. Reject UDP QUIC (443 -> forces HTTP/2 TCP), local discovery (mDNS/LLMNR/NetBIOS/SSDP),
-            //    WebRTC STUN/TURN leak ports, link-local, CGNAT, multicast, and broadcast ranges
+            // 4. Block local discovery noise and non-routable destinations only. Do not block UDP/443
+            //    or STUN/TURN ports: WebRTC (including WhatsApp voice/video) needs them. They still
+            //    use the final proxy outbound below, so allowing them here does not create a direct leak.
             put(JSONObject().apply {
                 put("type", "logical")
                 put("mode", "or")
@@ -329,7 +338,6 @@ object ConfigGenerator {
                     put(JSONObject().apply {
                         put("network", JSONArray().apply { put("udp") })
                         put("port", JSONArray().apply {
-                            put(443)
                             put(1900)
                             put(5353)
                         })
@@ -340,10 +348,7 @@ object ConfigGenerator {
                             put(138)
                             put(139)
                             put(445)
-                            put(3478)
-                            put(5349)
                             put(5355)
-                            put(19302)
                         })
                     })
                     put(JSONObject().apply {
@@ -487,7 +492,8 @@ object ConfigGenerator {
                 displayName = displayName,
                 protocol = protocolLabel,
                 server = host,
-                port = port
+                port = port,
+                supportsUdp = scheme != "anytls"
             ),
             outbound = outbound,
             domainHost = domainHost

@@ -528,7 +528,11 @@ class MainActivity : Activity() {
                         setTypeface(null, Typeface.BOLD)
                     })
                     addView(TextView(this@MainActivity).apply {
-                        text = "urltest probes every 10m (pauses when idle)"
+                        text = when {
+                            parsedNodes.all { it.supportsUdp } -> "urltest probes every 10m (pauses when idle)"
+                            parsedNodes.any { it.supportsUdp } -> "Auto prefers UDP-capable nodes for calls"
+                            else -> "No UDP-capable nodes detected; voice calls may fail"
+                        }
                         setTextColor(TEXT_SECONDARY)
                         textSize = 12f
                     })
@@ -598,7 +602,8 @@ class MainActivity : Activity() {
                         ellipsize = TextUtils.TruncateAt.END
                     })
                     addView(TextView(this@MainActivity).apply {
-                        text = "${node.server}:${node.port}"
+                        text = if (node.supportsUdp) "${node.server}:${node.port}"
+                            else "${node.server}:${node.port} · TCP-only"
                         setTextColor(TEXT_SECONDARY)
                         textSize = 11.5f
                         maxLines = 1
