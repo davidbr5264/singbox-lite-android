@@ -70,18 +70,17 @@ class MainActivity : Activity() {
         private const val LOG_POLL_MS = 2000L
         private const val PARSE_DEBOUNCE_MS = 250L
 
-        // Matte graphite + sage palette. No gradients, neon accents, or glossy surfaces.
-        private const val BG = 0xFF171B18.toInt()
-        private const val SURFACE = 0xFF202621.toInt()
-        private const val SURFACE_ELEVATED = 0xFF252D27.toInt()
-        private const val SELECTED_BG = 0xFF344036.toInt()
-        private const val BORDER_MUTED = 0xFF3A463C.toInt()
-        private const val ACCENT_SAGE = 0xFFA9B99D.toInt() // muted sage accent
-        private const val TEXT_PRIMARY = 0xFFE8EAE2.toInt()
-        private const val TEXT_SECONDARY = 0xFFA2ADA1.toInt()
-        private const val ERROR_RED = 0xFFC98E82.toInt() // matte terracotta
-        private const val PING_GREEN = 0xFFA9B99D.toInt()
-        private const val PING_AMBER = 0xFFC4AC7D.toInt()
+        // Material 3 baseline (default) dark purple scheme.
+        private const val BG = 0xFF141218.toInt()
+        private const val SURFACE = 0xFF211F26.toInt()
+        private const val SELECTED_BG = 0xFF332D41.toInt()
+        private const val BORDER_MUTED = 0xFF49454F.toInt()
+        private const val ACCENT_PURPLE = 0xFFD0BCFF.toInt()
+        private const val TEXT_PRIMARY = 0xFFE6E0E9.toInt()
+        private const val TEXT_SECONDARY = 0xFFCAC4D0.toInt()
+        private const val ERROR_RED = 0xFFF2B8B5.toInt()
+        private const val PING_GREEN = 0xFF6FBF8F.toInt()
+        private const val PING_AMBER = 0xFFD6B25E.toInt()
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -251,24 +250,12 @@ class MainActivity : Activity() {
 
     private lateinit var statusView: TextView
 
-    private lateinit var heroTitleView: TextView
-    private lateinit var heroSubtitleView: TextView
-    private lateinit var serverMetricValueView: TextView
-    private lateinit var routeMetricValueView: TextView
-    private lateinit var emptyNodesView: View
-
     private fun buildRootView(): View {
         @Suppress("DEPRECATION")
-        window.statusBarColor = BG
-        @Suppress("DEPRECATION")
-        window.navigationBarColor = BG
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            window.decorView.systemUiVisibility = 0
-        }
-
+        window.statusBarColor = SURFACE
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(BG)
+            setBackgroundColor(SURFACE)
         }
         root.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -282,100 +269,17 @@ class MainActivity : Activity() {
             insets
         }
 
-        // Quiet, editorial app header.
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(16), dp(20), dp(12))
-            setBackgroundColor(BG)
-        }
-        val mark = TextView(this).apply {
-            text = "S"
-            gravity = Gravity.CENTER
-            textSize = 19f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(BG)
-            background = roundedBox(ACCENT_SAGE, ACCENT_SAGE, radiusDp = 13)
-        }
-        header.addView(mark, LinearLayout.LayoutParams(dp(42), dp(42)))
-        val brand = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, 0, 0)
-            addView(label("SING-BOX LITE", 16f, TEXT_PRIMARY).apply {
-                setTypeface(null, Typeface.BOLD)
-                letterSpacing = 0.07f
-            })
-            addView(label("PRIVATE NETWORK", 9.5f, TEXT_SECONDARY).apply {
-                letterSpacing = 0.16f
-                setPadding(0, dp(2), 0, 0)
-            })
-        }
-        header.addView(brand, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        statusView = label("DISCONNECTED", 10f, TEXT_SECONDARY).apply {
-            gravity = Gravity.CENTER
-            letterSpacing = 0.06f
-            setTypeface(null, Typeface.BOLD)
-            background = roundedBox(SURFACE_ELEVATED, BORDER_MUTED, radiusDp = 20)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-        }
-        header.addView(statusView)
-        root.addView(header)
+        // App bar with live status
+        val bar = column(SURFACE)
+        bar.addView(label("sing-box Lite", 20f, TEXT_PRIMARY).apply { setTypeface(null, Typeface.BOLD) })
+        statusView = label("", 12.5f, TEXT_SECONDARY)
+        bar.addView(statusView)
+        root.addView(bar)
 
-        // Home page.
-        val home = column(BG).apply { setPadding(dp(18), dp(8), dp(18), dp(22)) }
-        val hero = column(SURFACE_ELEVATED).apply {
-            background = roundedBox(SURFACE_ELEVATED, BORDER_MUTED, radiusDp = 22)
-            setPadding(dp(20), dp(20), dp(20), dp(20))
-        }
-        hero.addView(label("SECURE CONNECTION", 10f, ACCENT_SAGE).apply {
-            letterSpacing = 0.15f
-            setTypeface(null, Typeface.BOLD)
-        })
-        heroTitleView = label("Your network,\nyour rules.", 26f, TEXT_PRIMARY).apply {
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(12), 0, dp(8))
-            letterSpacing = -0.02f
-        }
-        hero.addView(heroTitleView)
-        heroSubtitleView = label("Connect to route your device traffic through your selected sing-box server.", 13f, TEXT_SECONDARY).apply {
-            setLineSpacing(dp(3).toFloat(), 1f)
-        }
-        hero.addView(heroSubtitleView)
-
-        val metrics = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(18), 0, 0)
-        }
-        val serverMetric = metricBlock("SERVERS", "0 ready").also {
-            serverMetricValueView = it.getChildAt(1) as TextView
-        }
-        val routeMetric = metricBlock("ROUTING", "AUTO SELECT").also {
-            routeMetricValueView = it.getChildAt(1) as TextView
-        }
-        metrics.addView(serverMetric, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        metrics.addView(routeMetric, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        hero.addView(metrics)
-        home.addView(hero, marginParams(bottom = 20))
-
-        home.addView(sectionHeading("CONFIGURATION", "Add your server links"), marginParams(bottom = 10))
-        val inputCard = column(SURFACE).apply {
-            background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 18)
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-        }
-        val inputCaption = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        inputCaption.addView(label("SHARE LINKS / SUBSCRIPTION", 10f, TEXT_SECONDARY).apply {
-            letterSpacing = 0.1f
-            setTypeface(null, Typeface.BOLD)
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        inputCaption.addView(label("AUTO PARSE", 9f, ACCENT_SAGE).apply {
-            setTypeface(null, Typeface.BOLD)
-            background = roundedBox(SELECTED_BG, SELECTED_BG, radiusDp = 10)
-            setPadding(dp(8), dp(5), dp(8), dp(5))
-        })
-        inputCard.addView(inputCaption)
+        // Home
+        val home = column(BG)
         linkInput = EditText(this).apply {
-            hint = "Paste VLESS, Trojan, Shadowsocks… or a Base64 subscription"
+            hint = "Paste share links or a Base64 subscription"
             setHintTextColor(TEXT_SECONDARY)
             setTextColor(TEXT_PRIMARY)
             textSize = 13f
@@ -383,8 +287,8 @@ class MainActivity : Activity() {
             maxLines = 6
             gravity = Gravity.TOP or Gravity.START
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            background = roundedBox(BG, BORDER_MUTED, radiusDp = 13)
-            setPadding(dp(13), dp(12), dp(13), dp(12))
+            background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 6)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             setText(shareInput)
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -397,19 +301,13 @@ class MainActivity : Activity() {
                 }
             })
         }
-        inputCard.addView(linkInput, marginParams(top = 12))
-        inputCard.addView(label("Your links are stored securely on this device.", 11f, TEXT_SECONDARY).apply {
-            setPadding(dp(2), dp(9), 0, 0)
-        })
-        home.addView(inputCard, marginParams(bottom = 20))
-
-        home.addView(sectionHeading("PREFERENCES", "Fine-tune your tunnel"), marginParams(bottom = 10))
+        home.addView(linkInput)
         strictTlsSwitch = Switch(this).apply {
             text = "Strict security"
             setTextColor(TEXT_PRIMARY)
             textSize = 14f
             isChecked = strictTlsVerify
-            setPadding(dp(14), dp(13), dp(14), dp(13))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
             setOnCheckedChangeListener { _, checked ->
                 strictTlsVerify = checked
                 SecureStorage.setStrictTlsVerify(this@MainActivity, checked)
@@ -418,12 +316,12 @@ class MainActivity : Activity() {
                     else "Unencrypted and unverified links allowed. Reconnect to apply.", isError = !checked)
             }
         }
-        perAppBtn = row("Apps", PerAppPrefs.summaryText(perAppMode, selectedPackages.size)) { showPerAppDialog() }
-        bypassBtn = row("Bypass domains", "${bypassDomains.size} rules") { showBypassDomainsDialog() }
-        lanBtn = row("LAN sharing", if (lanShare.enabled) "On · port ${lanShare.port}" else "Off") { showLanShareDialog() }
-        val preferences = column(SURFACE).apply {
-            background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 18)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+        perAppBtn = row("Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}") { showPerAppDialog() }
+        bypassBtn = row("Bypass Domains (${bypassDomains.size})") { showBypassDomainsDialog() }
+        lanBtn = row(lanSummary()) { showLanShareDialog() }
+        val group = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 10)
             addView(strictTlsSwitch)
             addView(divider())
             addView(perAppBtn)
@@ -432,8 +330,8 @@ class MainActivity : Activity() {
             addView(divider())
             addView(lanBtn)
         }
-        home.addView(preferences, marginParams(bottom = 14))
-        val wipeButton = flatButton("Wipe saved links and logs") {
+        home.addView(group, marginParams(top = 12))
+        home.addView(flatButton("Wipe saved links and logs") {
             linksDirty = false
             SecureStorage.wipeLinks(this)
             shareInput = ""
@@ -442,191 +340,75 @@ class MainActivity : Activity() {
             latencyMap.clear()
             clearLog()
             setBanner("Saved links and logs wiped.")
-        }.apply {
-            gravity = Gravity.CENTER
-            setTextColor(ERROR_RED)
-            textSize = 12f
-            minHeight = dp(44)
-        }
-        home.addView(wipeButton)
+        }.apply { setTextColor(ERROR_RED) }, marginParams(top = 8))
 
-        // Server page.
-        val servers = column(BG).apply { setPadding(dp(18), dp(10), dp(18), dp(24)) }
+        // Servers
+        val servers = column(BG)
+        val emptyNodes = label("No servers yet. Paste a link on the Home tab.", 13f, TEXT_SECONDARY)
+        servers.addView(emptyNodes)
         nodesHeaderRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(0, 0, 0, dp(10))
         }
-        nodesTitleView = label("Servers", 22f, TEXT_PRIMARY).apply { setTypeface(null, Typeface.BOLD) }
+        nodesTitleView = label("", 15f, TEXT_PRIMARY)
         nodesHeaderRow.addView(nodesTitleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        pingAllBtn = flatButton("TEST ALL") { pingAllNodes() }.apply {
-            textSize = 10f
-            setTypeface(null, Typeface.BOLD)
-            letterSpacing = 0.06f
-            background = roundedBox(SURFACE_ELEVATED, BORDER_MUTED, radiusDp = 14)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-        }
+        pingAllBtn = flatButton("Ping All") { pingAllNodes() }
         nodesHeaderRow.addView(pingAllBtn)
         servers.addView(nodesHeaderRow)
-        val emptyCard = column(SURFACE_ELEVATED).apply {
-            background = roundedBox(SURFACE_ELEVATED, BORDER_MUTED, radiusDp = 18)
-            setPadding(dp(18), dp(20), dp(18), dp(20))
-        }
-        emptyCard.addView(label("NO SERVERS ADDED", 10f, ACCENT_SAGE).apply {
-            letterSpacing = 0.12f
-            setTypeface(null, Typeface.BOLD)
-        })
-        emptyCard.addView(label("Your server list is waiting.", 18f, TEXT_PRIMARY).apply {
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(9), 0, dp(5))
-        })
-        emptyCard.addView(label("Paste a share link or subscription on the Home tab to get started.", 13f, TEXT_SECONDARY))
-        val emptyNodes = emptyCard
-        emptyNodesView = emptyCard
-        servers.addView(emptyNodes, marginParams(top = 4, bottom = 12))
         nodesContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         servers.addView(nodesContainer)
 
-        // Activity page.
-        val log = column(BG).apply { setPadding(dp(18), dp(10), dp(18), dp(24)) }
-        val logHeading = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val logTitle = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(label("ACTIVITY", 10f, ACCENT_SAGE).apply {
-                letterSpacing = 0.14f
-                setTypeface(null, Typeface.BOLD)
-            })
-            addView(label("Connection log", 22f, TEXT_PRIMARY).apply {
-                setTypeface(null, Typeface.BOLD)
-                setPadding(0, dp(4), 0, 0)
-            })
-        }
-        logHeading.addView(logTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        logHeading.addView(flatButton("CLEAR") { clearLog() }.apply {
-            textSize = 10f
-            setTypeface(null, Typeface.BOLD)
-            letterSpacing = 0.08f
-            background = roundedBox(SURFACE_ELEVATED, BORDER_MUTED, radiusDp = 12)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-        })
-        log.addView(logHeading, marginParams(bottom = 14))
-        val logCard = column(SURFACE).apply {
-            background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 18)
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-        }
+        // Log
+        val log = column(BG)
+        log.addView(flatButton("Clear log") { clearLog() }.apply { gravity = Gravity.END })
         logsView = label("", 11.5f, TEXT_SECONDARY).apply {
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
-            setLineSpacing(dp(3).toFloat(), 1f)
-            minHeight = dp(180)
         }
-        logCard.addView(logsView)
-        log.addView(logCard)
-        log.addView(label("Recent events reported by the sing-box core appear here.", 11f, TEXT_SECONDARY).apply {
-            setPadding(dp(2), dp(10), dp(2), 0)
-        })
+        log.addView(logsView)
 
         val pages = listOf(home, servers, log).map { page ->
             ScrollView(this).apply {
                 setBackgroundColor(BG)
-                isFillViewport = true
-                clipToPadding = false
                 addView(page)
             }
         }
+        val tabs = LinearLayout(this).apply { setBackgroundColor(SURFACE) }
+        val tabButtons = mutableListOf<Button>()
+        fun showTab(index: Int) {
+            pages.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.GONE }
+            tabButtons.forEachIndexed { i, b -> b.setTextColor(if (i == index) ACCENT_PURPLE else TEXT_SECONDARY) }
+            emptyNodes.visibility = if (parsedNodes.isEmpty()) View.VISIBLE else View.GONE
+        }
+        listOf("Home", "Servers", "Log").forEachIndexed { i, name ->
+            val tab = flatButton(name) { showTab(i) }
+            tabButtons.add(tab)
+            tabs.addView(tab, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        root.addView(tabs)
         pages.forEach { root.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)) }
 
-        // Compact bottom navigation.
-        val tabs = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 18)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-        }
-        val navItems = mutableListOf<LinearLayout>()
-        val navIcons = listOf("⌂", "◈", "≋")
-        val navLabels = listOf("HOME", "SERVERS", "ACTIVITY")
-        fun showTab(index: Int) {
-            pages.forEachIndexed { i, view -> view.visibility = if (i == index) View.VISIBLE else View.GONE }
-            navItems.forEachIndexed { i, item ->
-                val selected = i == index
-                item.background = if (selected) roundedBox(SELECTED_BG, SELECTED_BG, radiusDp = 13) else null
-                (item.getChildAt(0) as TextView).setTextColor(if (selected) ACCENT_SAGE else TEXT_SECONDARY)
-                (item.getChildAt(1) as TextView).setTextColor(if (selected) TEXT_PRIMARY else TEXT_SECONDARY)
-            }
-            emptyNodesView.visibility = if (parsedNodes.isEmpty()) View.VISIBLE else View.GONE
-        }
-        navLabels.forEachIndexed { index, name ->
-            val item = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                setPadding(dp(4), dp(8), dp(4), dp(8))
-                isClickable = true
-                isFocusable = true
-                setOnClickListener { showTab(index) }
-                addView(label(navIcons[index], 17f, TEXT_SECONDARY).apply { gravity = Gravity.CENTER })
-                addView(label(name, 9f, TEXT_SECONDARY).apply {
-                    gravity = Gravity.CENTER
-                    letterSpacing = 0.08f
-                    setTypeface(null, Typeface.BOLD)
-                    setPadding(0, dp(3), 0, 0)
-                })
-            }
-            navItems.add(item)
-            tabs.addView(item, LinearLayout.LayoutParams(0, dp(54), 1f))
-        }
-        root.addView(tabs, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            setMargins(dp(18), dp(8), dp(18), dp(8))
-        })
-
-        // A quiet inline message and a persistent primary action remain visible on every page.
-        bannerView = label("", 11.5f, ACCENT_SAGE).apply {
-            setPadding(dp(18), dp(5), dp(18), dp(4))
+        // Message line and the Start/Stop button stay pinned under every tab
+        bannerView = label("", 12f, ACCENT_PURPLE).apply {
+            setPadding(dp(16), dp(6), dp(16), 0)
             visibility = View.GONE
         }
         root.addView(bannerView)
         connectBtn = Button(this).apply {
             isAllCaps = false
             stateListAnimator = null
-            textSize = 14f
-            letterSpacing = 0.09f
+            textSize = 17f
             setTypeface(null, Typeface.BOLD)
-            minHeight = dp(56)
             setOnClickListener {
                 if (isRunning) startService(BoxVpnService.stopIntent(this@MainActivity))
                 else connectWithValidation()
             }
         }
-        root.addView(connectBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)).apply {
-            setMargins(dp(18), dp(4), dp(18), dp(12))
+        root.addView(connectBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54)).apply {
+            setMargins(dp(14), dp(8), dp(14), dp(12))
         })
         showTab(0)
         return root
-    }
-
-    private fun metricBlock(caption: String, value: String): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        addView(label(caption, 9f, TEXT_SECONDARY).apply {
-            letterSpacing = 0.12f
-            setTypeface(null, Typeface.BOLD)
-        })
-        addView(label(value, 12f, TEXT_PRIMARY).apply {
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(4), 0, 0)
-        })
-    }
-
-    private fun sectionHeading(kicker: String, title: String): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        addView(label(kicker, 9.5f, ACCENT_SAGE).apply {
-            letterSpacing = 0.15f
-            setTypeface(null, Typeface.BOLD)
-        })
-        addView(label(title, 19f, TEXT_PRIMARY).apply {
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, dp(3), 0, 0)
-        })
     }
 
     private fun column(color: Int) = LinearLayout(this).apply {
@@ -646,28 +428,17 @@ class MainActivity : Activity() {
         isAllCaps = false
         textSize = 13f
         background = null
-        setTextColor(ACCENT_SAGE)
+        setTextColor(ACCENT_PURPLE)
         setOnClickListener { onClick() }
     }
 
-    private fun settingRowText(title: String, detail: String): CharSequence {
-        val text = android.text.SpannableString("$title\n$detail")
-        val detailStart = title.length + 1
-        text.setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, title.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        text.setSpan(android.text.style.RelativeSizeSpan(0.82f), detailStart, text.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        text.setSpan(android.text.style.ForegroundColorSpan(TEXT_SECONDARY), detailStart, text.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        return text
-    }
-
-    private fun row(title: String, detail: String, onClick: () -> Unit) = flatButton("", onClick).apply {
-        text = settingRowText(title, detail)
+    private fun row(value: String, onClick: () -> Unit) = flatButton(value, onClick).apply {
         textSize = 14f
         gravity = Gravity.CENTER_VERTICAL or Gravity.START
         setTextColor(TEXT_PRIMARY)
-        minHeight = dp(62)
+        minHeight = dp(52)
         stateListAnimator = null
-        setPadding(dp(14), dp(9), dp(14), dp(9))
-        isSingleLine = false
+        setPadding(dp(14), dp(10), dp(14), dp(10))
     }
 
     private fun divider() = View(this).apply {
@@ -689,7 +460,7 @@ class MainActivity : Activity() {
 
     private fun setBanner(message: String, isError: Boolean = false) {
         bannerView.text = message
-        bannerView.setTextColor(if (isError) ERROR_RED else ACCENT_SAGE)
+        bannerView.setTextColor(if (isError) ERROR_RED else ACCENT_PURPLE)
         bannerView.visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
     }
 
@@ -697,36 +468,16 @@ class MainActivity : Activity() {
         val sharedAt = if (isRunning && lanShare.enabled) {
             LanShare.localAddresses().joinToString { "$it:${lanShare.port}" }
         } else ""
-        statusView.text = if (isRunning) "CONNECTED" else "DISCONNECTED"
+        statusView.text = when {
+            !isRunning -> "○ Disconnected"
+            sharedAt.isEmpty() -> "● Connected"
+            else -> "● Connected · LAN $sharedAt"
+        }
         statusView.setTextColor(if (isRunning) PING_GREEN else TEXT_SECONDARY)
-        statusView.background = roundedBox(
-            if (isRunning) SELECTED_BG else SURFACE_ELEVATED,
-            if (isRunning) BORDER_MUTED else BORDER_MUTED,
-            radiusDp = 20
-        )
-        heroTitleView.text = if (isRunning) "Tunnel active.\nTraffic is routed." else "Your network,\nyour rules."
-        heroSubtitleView.text = when {
-            !isRunning -> "Connect to route your device traffic through your selected sing-box server."
-            sharedAt.isNotEmpty() -> "Your VPN tunnel is active. LAN sharing is available at $sharedAt."
-            else -> "Your VPN tunnel is active. Device traffic is being sent through the selected outbound."
-        }
-        connectBtn.text = if (isRunning) "DISCONNECT VPN" else "CONNECT VPN"
-        connectBtn.background = if (isRunning) {
-            roundedBox(SELECTED_BG, ACCENT_SAGE, strokeDp = 1, radiusDp = 18)
-        } else {
-            roundedBox(ACCENT_SAGE, ACCENT_SAGE, strokeDp = 1, radiusDp = 18)
-        }
-        connectBtn.setTextColor(if (isRunning) TEXT_PRIMARY else BG)
-        updateMetricsUi()
-    }
-
-    private fun updateMetricsUi() {
-        if (!::serverMetricValueView.isInitialized) return
-        serverMetricValueView.text = "${parsedNodes.size} ready"
-        routeMetricValueView.text = when {
-            selectedNodeTag == null -> "AUTO SELECT"
-            else -> parsedNodes.firstOrNull { it.tag == selectedNodeTag }?.displayName?.uppercase()?.take(18) ?: "MANUAL"
-        }
+        connectBtn.text = if (isRunning) "Disconnect" else "Connect"
+        val color = if (isRunning) TEXT_PRIMARY else ACCENT_PURPLE
+        connectBtn.background = roundedBox(color, color, radiusDp = 6)
+        connectBtn.setTextColor(SURFACE)
     }
 
     private fun reparseNodes(initial: Boolean) {
@@ -742,10 +493,6 @@ class MainActivity : Activity() {
             setBanner("")
         }
         renderNodeList()
-        updateMetricsUi()
-        if (::emptyNodesView.isInitialized) {
-            emptyNodesView.visibility = if (parsedNodes.isEmpty()) View.VISIBLE else View.GONE
-        }
     }
 
     private fun renderNodeList() {
@@ -756,7 +503,7 @@ class MainActivity : Activity() {
         }
 
         nodesHeaderRow.visibility = View.VISIBLE
-        nodesTitleView.text = "Servers · ${parsedNodes.size}"
+        nodesTitleView.text = "Nodes (${parsedNodes.size})"
         pingAllBtn.isEnabled = !isPingingAll
         pingAllBtn.text = if (isPingingAll) "Pinging..." else "Ping All"
 
@@ -766,12 +513,11 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = roundedBox(
-                    fillColor = if (autoSelected) SELECTED_BG else SURFACE_ELEVATED,
-                    strokeColor = if (autoSelected) ACCENT_SAGE else BORDER_MUTED,
-                    strokeDp = 1,
-                    radiusDp = 17
+                    fillColor = if (autoSelected) SELECTED_BG else SURFACE,
+                    strokeColor = if (autoSelected) ACCENT_PURPLE else BORDER_MUTED,
+                    strokeDp = if (autoSelected) 2 else 1
                 )
-                setPadding(dp(15), dp(14), dp(15), dp(14))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
                 setOnClickListener { selectNode(null) }
 
                 val col = LinearLayout(this@MainActivity).apply {
@@ -783,11 +529,7 @@ class MainActivity : Activity() {
                         setTypeface(null, Typeface.BOLD)
                     })
                     addView(TextView(this@MainActivity).apply {
-                        text = when {
-                            parsedNodes.all { it.supportsUdp } -> "urltest probes every 10m (pauses when idle)"
-                            parsedNodes.any { it.supportsUdp } -> "Auto prefers UDP-capable nodes for calls"
-                            else -> "No UDP-capable nodes detected; voice calls may fail"
-                        }
+                        text = "urltest probes every 10m (pauses when idle)"
                         setTextColor(TEXT_SECONDARY)
                         textSize = 12f
                     })
@@ -797,7 +539,7 @@ class MainActivity : Activity() {
                 if (autoSelected) {
                     addView(TextView(this@MainActivity).apply {
                         text = "ACTIVE"
-                        setTextColor(ACCENT_SAGE)
+                        setTextColor(ACCENT_PURPLE)
                         textSize = 11f
                         setTypeface(null, Typeface.BOLD)
                     })
@@ -816,7 +558,7 @@ class MainActivity : Activity() {
                 else -> "${pingMs} ms"
             }
             val pingColor = when {
-                pingMs == null -> ACCENT_SAGE
+                pingMs == null -> ACCENT_PURPLE
                 pingMs < 0 -> ERROR_RED
                 pingMs < 150 -> PING_GREEN
                 pingMs < 350 -> PING_AMBER
@@ -827,22 +569,21 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = roundedBox(
-                    fillColor = if (isSelected) SELECTED_BG else SURFACE_ELEVATED,
-                    strokeColor = if (isSelected) ACCENT_SAGE else BORDER_MUTED,
-                    strokeDp = 1,
-                    radiusDp = 17
+                    fillColor = if (isSelected) SELECTED_BG else SURFACE,
+                    strokeColor = if (isSelected) ACCENT_PURPLE else BORDER_MUTED,
+                    strokeDp = if (isSelected) 2 else 1
                 )
-                setPadding(dp(12), dp(12), dp(12), dp(12))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
                 if (parsedNodes.size > 1) {
                     setOnClickListener { selectNode(node.tag) }
                 }
 
                 addView(TextView(this@MainActivity).apply {
                     text = node.protocol
-                    setTextColor(ACCENT_SAGE)
+                    setTextColor(ACCENT_PURPLE)
                     textSize = 11f
                     setTypeface(null, Typeface.BOLD)
-                    background = roundedBox(BG, BORDER_MUTED, strokeDp = 1, radiusDp = 8)
+                    background = roundedBox(BG, ACCENT_PURPLE, strokeDp = 1, radiusDp = 6)
                     setPadding(dp(6), dp(2), dp(6), dp(2))
                 })
 
@@ -858,8 +599,7 @@ class MainActivity : Activity() {
                         ellipsize = TextUtils.TruncateAt.END
                     })
                     addView(TextView(this@MainActivity).apply {
-                        text = if (node.supportsUdp) "${node.server}:${node.port}"
-                            else "${node.server}:${node.port} · TCP-only"
+                        text = "${node.server}:${node.port}"
                         setTextColor(TEXT_SECONDARY)
                         textSize = 11.5f
                         maxLines = 1
@@ -939,7 +679,6 @@ class MainActivity : Activity() {
             setBanner("Selected outbound: $label")
         }
         renderNodeList()
-        updateMetricsUi()
     }
 
     private fun pingAllNodes() {
@@ -1042,7 +781,7 @@ class MainActivity : Activity() {
         val result = BypassDomains.parse(text)
         bypassDomains = result.domains
         SecureStorage.setBypassDomains(this, bypassDomains)
-        bypassBtn.text = settingRowText("Bypass domains", "${bypassDomains.size} rules")
+        bypassBtn.text = "Bypass Domains (${bypassDomains.size})"
         if (isRunning && shareInput.isNotBlank()) {
             persistLinksIfDirty()
             startService(BoxVpnService.reloadIntent(this, strictTlsVerify, selectedNodeTag))
@@ -1151,7 +890,7 @@ class MainActivity : Activity() {
             return
         }
         lanShare = share
-        lanBtn.text = settingRowText("LAN sharing", if (lanShare.enabled) "On · port ${lanShare.port}" else "Off")
+        lanBtn.text = lanSummary()
         if (isRunning && shareInput.isNotBlank()) {
             persistLinksIfDirty()
             startService(BoxVpnService.reloadIntent(this, strictTlsVerify, selectedNodeTag))
@@ -1246,14 +985,14 @@ class MainActivity : Activity() {
             isAllCaps = false
             textSize = 11.5f
             background = null
-            setTextColor(ACCENT_SAGE)
+            setTextColor(ACCENT_PURPLE)
         }
         val clearBtn = Button(this).apply {
             text = "Clear (${draftSelected.size})"
             isAllCaps = false
             textSize = 11.5f
             background = null
-            setTextColor(ACCENT_SAGE)
+            setTextColor(ACCENT_PURPLE)
         }
         controlsRow.addView(sysCheck, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         controlsRow.addView(selectShownBtn)
@@ -1354,7 +1093,7 @@ class MainActivity : Activity() {
                 perAppMode = draftMode
                 selectedPackages = draftSelected.toSet()
                 PerAppPrefs.saveSettings(this, perAppMode, selectedPackages)
-                perAppBtn.text = settingRowText("Apps", PerAppPrefs.summaryText(perAppMode, selectedPackages.size))
+                perAppBtn.text = "Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}"
                 if (isRunning && shareInput.isNotBlank()) {
                     connectWithValidation()
                     setBanner("Per-app routing updated and tunnel restarted.")

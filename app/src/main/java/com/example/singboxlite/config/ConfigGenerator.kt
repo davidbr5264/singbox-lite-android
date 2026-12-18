@@ -10,10 +10,7 @@ data class NodeSummary(
     val displayName: String,
     val protocol: String,
     val server: String,
-    val port: Int,
-    // The standard sing-box AnyTLS outbound does not expose a UDP network option in the
-    // version used by this app. Do not let latency-only Auto selection prefer it for calls.
-    val supportsUdp: Boolean = true
+    val port: Int
 )
 
 data class BuildResult(val json: String, val skippedLinks: Int)
@@ -68,9 +65,6 @@ object ConfigGenerator {
         // A pinned node is the only one loaded: urltest would otherwise probe every node at each start.
         // Choosing another node (or Auto) rebuilds the config and reloads the core.
         val parsedNodes = allNodes.firstOrNull { it.summary.tag == selectedNodeTag }?.let(::listOf) ?: allNodes
-        // HTTP latency probes do not test UDP. Prefer UDP-capable nodes in Auto so a fast AnyTLS
-        // endpoint cannot silently win while breaking WebRTC/voice media. Manual selection remains.
-        val autoNodes = parsedNodes.filter { it.summary.supportsUdp }.ifEmpty { parsedNodes }
 
         val proxyDomains = parsedNodes.mapNotNullTo(linkedSetOf()) { it.domainHost }
         val rootConfig = JSONObject().apply {
@@ -100,6 +94,11 @@ object ConfigGenerator {
                     put("stack", "system")
                     put("auto_route", true)
                     put("udp_timeout", "45s")
+                    // One UDP session per destination IP instead of per app socket. VoIP/WebRTC (WhatsApp,
+                    // Meet, ...) probes several peers from one socket; with a single shared session the
+                    // first packet's route (e.g. a private-LAN candidate -> direct) would be applied to
+                    // every later packet of that socket, so calls skipped the proxy or were rejected.
+                    put("udp_mapping", "address_dependent")
                 })
                 if (lanShare.enabled) put(buildLanInbound(lanShare))
             })
@@ -122,9 +121,7 @@ object ConfigGenerator {
                     put(JSONObject().apply {
                         put("type", "urltest")
                         put("tag", "auto")
-                        put("outbounds", JSONArray().apply {
-                            autoNodes.forEach { put(it.summary.tag) }
-                        })
+                        put("outbounds", JSONArray().apply { nodeTags.forEach { put(it) } })
                         put("url", "https://cp.cloudflare.com/generate_204")
                         put("interval", "10m")
                         put("idle_timeout", "30m")
@@ -305,6 +302,22 @@ object ConfigGenerator {
             }
             // 2. Sniff protocols & hijack plain DNS to sing-box DNS engine before any IPv6/UDP reject rules
             put(JSONObject().apply { put("action", "sniff") })
+            // sing-box closes STUN sessions after 10 s of silence by default. A call that is ringing, on
+            // hold or muted can be quiet for longer, and a new session would get a new proxy-side port,
+            // which the call relay does not know. Applies to STUN/TURN/WhatsApp relay traffic only.
+            put(JSONObject().apply {
+                put("type", "logical")
+                put("mode", "or")
+                put("rules", JSONArray().apply {
+                    put(JSONObject().apply { put("protocol", JSONArray().apply { put("stun") }) })
+                    put(JSONObject().apply {
+                        put("network", JSONArray().apply { put("udp") })
+                        put("port", JSONArray().apply { put(3478); put(5349); put(19302) })
+                    })
+                })
+                put("action", "route-options")
+                put("udp_timeout", "3m")
+            })
             put(JSONObject().apply {
                 put("type", "logical")
                 put("mode", "or")
@@ -328,13 +341,18 @@ object ConfigGenerator {
                     put("outbound", "direct")
                 })
             }
-            // 4. Block local discovery noise and non-routable destinations only. Do not block UDP/443
-            //    or STUN/TURN ports: WebRTC (including WhatsApp voice/video) needs them. They still
-            //    use the final proxy outbound below, so allowing them here does not create a direct leak.
+            // 4. Reject QUIC (forces HTTP/2 over TCP), local discovery (mDNS/LLMNR/NetBIOS/SSDP/SMB),
+            //    link-local, CGNAT, multicast and broadcast ranges. STUN/TURN (3478, 5349, 19302) is NOT
+            //    blocked: it carries WhatsApp / WebRTC call setup, and through the proxy it reveals only
+            //    the proxy's address. QUIC is matched by sniffed protocol, so UDP/443 STUN-TURN still works.
             put(JSONObject().apply {
                 put("type", "logical")
                 put("mode", "or")
                 put("rules", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("network", JSONArray().apply { put("udp") })
+                        put("protocol", JSONArray().apply { put("quic") })
+                    })
                     put(JSONObject().apply {
                         put("network", JSONArray().apply { put("udp") })
                         put("port", JSONArray().apply {
@@ -492,8 +510,7 @@ object ConfigGenerator {
                 displayName = displayName,
                 protocol = protocolLabel,
                 server = host,
-                port = port,
-                supportsUdp = scheme != "anytls"
+                port = port
             ),
             outbound = outbound,
             domainHost = domainHost
