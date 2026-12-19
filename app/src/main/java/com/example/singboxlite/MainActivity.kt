@@ -120,9 +120,12 @@ class MainActivity : Activity() {
     private lateinit var nodesContainer: LinearLayout
     private lateinit var logsView: TextView
 
+    // Bumped by every parse; a background result that is no longer the newest one is dropped.
+    private val parseGeneration = AtomicInteger(0)
+
     private val parseRunnable = Runnable {
         if (!destroyed.get()) {
-            reparseNodes(initial = false)
+            reparseNodesInBackground()
         }
     }
 
@@ -152,13 +155,15 @@ class MainActivity : Activity() {
         @Suppress("DEPRECATION")
         window.navigationBarColor = SURFACE
 
+        // Links first: an unreadable (lost Keystore key) set of links also clears the selected node.
         shareInput = SecureStorage.loadLinks(this)
-        strictTlsVerify = SecureStorage.isStrictTlsVerify(this)
-        selectedNodeTag = SecureStorage.getSelectedNodeTag(this)
-        perAppMode = PerAppPrefs.getMode(this)
-        selectedPackages = PerAppPrefs.getSelectedPackages(this)
-        bypassDomains = SecureStorage.getBypassDomains(this)
-        lanShare = SecureStorage.getLanShare(this)
+        val settings = SecureStorage.loadSettings(this)
+        strictTlsVerify = settings.strictTlsVerify
+        selectedNodeTag = settings.selectedNodeTag
+        perAppMode = settings.perAppMode
+        selectedPackages = settings.perAppPackages
+        bypassDomains = settings.bypassDomains
+        lanShare = settings.lanShare
         isRunning = VpnStateBridge.isRunning(this)
 
         setContentView(buildRootView())
@@ -481,7 +486,29 @@ class MainActivity : Activity() {
     }
 
     private fun reparseNodes(initial: Boolean) {
-        parsedNodes = runCatching { ConfigGenerator.extractNodeSummaries(shareInput, strictTlsVerify) }.getOrDefault(emptyList())
+        parseGeneration.incrementAndGet() // supersedes a background parse that is still running
+        applyParsedNodes(
+            runCatching { ConfigGenerator.extractNodeSummaries(shareInput, strictTlsVerify) }.getOrDefault(emptyList()),
+            initial
+        )
+    }
+
+    /** Typing in the link box: a large subscription is parsed off the main thread, so that keystrokes stay smooth. */
+    private fun reparseNodesInBackground() {
+        val input = shareInput
+        val strict = strictTlsVerify
+        val generation = parseGeneration.incrementAndGet()
+        ioExecutor.execute {
+            val nodes = runCatching { ConfigGenerator.extractNodeSummaries(input, strict) }.getOrDefault(emptyList())
+            if (destroyed.get()) return@execute
+            mainHandler.post {
+                if (!destroyed.get() && parseGeneration.get() == generation) applyParsedNodes(nodes, initial = false)
+            }
+        }
+    }
+
+    private fun applyParsedNodes(nodes: List<NodeSummary>, initial: Boolean) {
+        parsedNodes = nodes
         val validKeys = parsedNodes.mapTo(HashSet()) { latencyKey(it) }
         latencyMap.keys.retainAll(validKeys)
 

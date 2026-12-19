@@ -160,16 +160,55 @@ object SecureStorage {
         return String(cipher.doFinal(combined, IV_LENGTH_BYTES, combined.size - IV_LENGTH_BYTES), Charsets.UTF_8)
     }
 
-    fun getLanShare(context: Context): LanShare = withStateLock(context) { obj ->
-        LanShare(
-            enabled = obj.optBoolean(KEY_LAN_ENABLED, false),
-            port = obj.optInt(KEY_LAN_PORT, LanShare.DEFAULT_PORT),
-            requireAuth = obj.optBoolean(KEY_LAN_AUTH, true),
-            username = obj.optString(KEY_LAN_USER, LanShare.DEFAULT_USER),
-            // Unreadable (lost Keystore key) becomes empty, which fails closed when auth is required.
-            password = runCatching { decrypt(obj.optString(KEY_LAN_PASSWORD, "")) }.getOrDefault("")
+    /** Everything except the links, read in one pass. */
+    data class Settings(
+        val strictTlsVerify: Boolean,
+        val selectedNodeTag: String?,
+        val perAppMode: PerAppMode,
+        val perAppPackages: Set<String>,
+        val bypassDomains: List<String>,
+        val lanShare: LanShare
+    )
+
+    /**
+     * Start-up and every (re)connect need all of these. One call takes the cross-process file lock and
+     * parses the state file once, where the individual getters would do so once each.
+     */
+    fun loadSettings(context: Context): Settings = withStateLock(context) { obj ->
+        Settings(
+            strictTlsVerify = obj.optBoolean(KEY_STRICT_TLS, true),
+            selectedNodeTag = obj.optString(KEY_SELECTED_NODE, "").takeIf { it.isNotBlank() },
+            perAppMode = PerAppMode.fromName(obj.optString(KEY_PER_APP_MODE, "").takeIf { it.isNotBlank() }),
+            perAppPackages = readPerAppPackages(obj),
+            bypassDomains = readBypassDomains(obj),
+            lanShare = readLanShare(obj)
         )
     }
+
+    private fun readLanShare(obj: JSONObject): LanShare = LanShare(
+        enabled = obj.optBoolean(KEY_LAN_ENABLED, false),
+        port = obj.optInt(KEY_LAN_PORT, LanShare.DEFAULT_PORT),
+        requireAuth = obj.optBoolean(KEY_LAN_AUTH, true),
+        username = obj.optString(KEY_LAN_USER, LanShare.DEFAULT_USER),
+        // Unreadable (lost Keystore key) becomes empty, which fails closed when auth is required.
+        password = runCatching { decrypt(obj.optString(KEY_LAN_PASSWORD, "")) }.getOrDefault("")
+    )
+
+    private fun readBypassDomains(obj: JSONObject): List<String> {
+        val arr = obj.optJSONArray(KEY_BYPASS_DOMAINS) ?: return emptyList()
+        return (0 until arr.length()).map { arr.optString(it, "") }.filter { it.isNotBlank() }
+    }
+
+    private fun readPerAppPackages(obj: JSONObject): Set<String> {
+        val arr = obj.optJSONArray(KEY_PER_APP_PACKAGES) ?: return emptySet()
+        return buildSet(arr.length()) {
+            for (i in 0 until arr.length()) {
+                arr.optString(i, "").takeIf { it.isNotBlank() }?.let(::add)
+            }
+        }
+    }
+
+    fun getLanShare(context: Context): LanShare = withStateLock(context) { obj -> readLanShare(obj) }
 
     fun setLanShare(context: Context, share: LanShare) {
         val password = Base64.encodeToString(encryptBytes(share.password.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
@@ -262,10 +301,7 @@ object SecureStorage {
         }
     }
 
-    fun getBypassDomains(context: Context): List<String> = withStateLock(context) { obj ->
-        val arr = obj.optJSONArray(KEY_BYPASS_DOMAINS) ?: return@withStateLock emptyList()
-        (0 until arr.length()).map { arr.optString(it, "") }.filter { it.isNotBlank() }
-    }
+    fun getBypassDomains(context: Context): List<String> = withStateLock(context) { obj -> readBypassDomains(obj) }
 
     fun setBypassDomains(context: Context, domains: List<String>) {
         updateState(context) { obj ->
@@ -278,12 +314,7 @@ object SecureStorage {
     }
 
     internal fun getPerAppPackageSet(context: Context): Set<String> = withStateLock(context) { obj ->
-        val arr = obj.optJSONArray(KEY_PER_APP_PACKAGES) ?: return@withStateLock emptySet()
-        buildSet(arr.length()) {
-            for (i in 0 until arr.length()) {
-                arr.optString(i, "").takeIf { it.isNotBlank() }?.let(::add)
-            }
-        }
+        readPerAppPackages(obj)
     }
 
     internal fun savePerAppSettings(context: Context, modeName: String, packages: Set<String>) {

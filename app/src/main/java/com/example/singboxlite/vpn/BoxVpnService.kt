@@ -28,7 +28,6 @@ import com.example.singboxlite.MainActivity
 import com.example.singboxlite.R
 import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.PerAppMode
-import com.example.singboxlite.config.PerAppPrefs
 import com.example.singboxlite.config.SecureStorage
 import io.nekohasekai.libbox.*
 import java.io.File
@@ -115,6 +114,13 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var lastNotificationStatus: String = ""
     private var pendingPerAppMode: PerAppMode? = null
     private var pendingPerAppPackages: Set<String>? = null
+    // Refreshed with every config build (start and reload), so that openTun() needs no storage read.
+    @Volatile
+    private var lanSharingEnabled = false
+    @Volatile
+    private var storedPerAppMode = PerAppMode.ALL
+    @Volatile
+    private var storedPerAppPackages: Set<String> = emptySet()
     private var contentIntent: PendingIntent? = null
     private var disconnectAction: Notification.Action? = null
     private val ifIndexCache = ConcurrentHashMap<String, Int>()
@@ -161,17 +167,19 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun buildConfigForIntent(intent: Intent?): Pair<String, String?> {
-        val lanShare = SecureStorage.getLanShare(this)
         val rawLinks = SecureStorage.loadLinks(this)
-        val defaultStrictTls = SecureStorage.isStrictTlsVerify(this)
-        val strictTls = intent?.getBooleanExtra(EXTRA_STRICT_TLS, defaultStrictTls) ?: defaultStrictTls
-        val selectedNode = intent?.getStringExtra(EXTRA_SELECTED_NODE)
-            ?: SecureStorage.getSelectedNodeTag(this)
+        val settings = SecureStorage.loadSettings(this)
+        val lanShare = settings.lanShare
+        lanSharingEnabled = lanShare.enabled
+        storedPerAppMode = settings.perAppMode
+        storedPerAppPackages = settings.perAppPackages
+        val strictTls = intent?.getBooleanExtra(EXTRA_STRICT_TLS, settings.strictTlsVerify) ?: settings.strictTlsVerify
+        val selectedNode = intent?.getStringExtra(EXTRA_SELECTED_NODE) ?: settings.selectedNodeTag
         val result = ConfigGenerator.buildConfigFromInput(
             rawInput = rawLinks,
             strictTlsVerify = strictTls,
             selectedNodeTag = selectedNode,
-            bypassDomains = SecureStorage.getBypassDomains(this),
+            bypassDomains = settings.bypassDomains,
             lanShare = lanShare
         )
         File(filesDir, "cache.db").delete() // DNS history written by earlier versions
@@ -404,7 +412,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         // Replies to LAN proxy clients must leave by Wi-Fi / hotspot, not loop into the TUN. The core
         // already sends private destinations direct. 172.16/12 stays: the TUN's own subnet is inside it.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && SecureStorage.getLanShare(this).enabled) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && lanSharingEnabled) {
             builder.excludeRoute(IpPrefix(InetAddress.getByName("10.0.0.0"), 8))
             builder.excludeRoute(IpPrefix(InetAddress.getByName("192.168.0.0"), 16))
         }
@@ -431,8 +439,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun applyPerAppRouting(builder: Builder) {
-        val mode = pendingPerAppMode ?: PerAppPrefs.getMode(this)
-        val rawSelected = pendingPerAppPackages ?: PerAppPrefs.getSelectedPackages(this)
+        val mode = pendingPerAppMode ?: storedPerAppMode
+        val rawSelected = pendingPerAppPackages ?: storedPerAppPackages
         val selected = rawSelected.filter { it.isNotBlank() && it != packageName }
 
         // This app must stay inside the VPN: the system stack accepts app TCP connections on a local

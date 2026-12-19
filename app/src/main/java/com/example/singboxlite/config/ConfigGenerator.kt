@@ -27,6 +27,11 @@ object ConfigGenerator {
     private val uuidRegex = Regex("""^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$""")
     private val realityKeyRegex = Regex("""^[A-Za-z0-9_-]{43}$""")
     private val shortIdRegex = Regex("""^([0-9a-fA-F]{2}){0,8}$""")
+    private val earlyDataRegex = Regex("""\?ed=(\d+)$""")
+    private val insecureParamKeys = listOf("insecure", "allowInsecure", "allow_insecure")
+    private val hysteria2Obfs = setOf("salamander", "gecko")
+    private val tuicCongestionControls = setOf("cubic", "new_reno", "bbr")
+    private val shadowsocksPlugins = setOf("", "obfs-local", "v2ray-plugin")
     // Split on commas only when another share link follows: query values such as alpn=h2,http/1.1 contain commas.
     private val linkSeparatorRegex = Regex(""",(?=\s*[A-Za-z][A-Za-z0-9+.-]*://)""")
 
@@ -442,8 +447,12 @@ object ConfigGenerator {
         parseLines(decodeInputLines(rawInput), strictTlsVerify)
 
     private fun parseLines(lines: List<String>, strictTlsVerify: Boolean): List<ParsedNode> =
-        lines.mapIndexedNotNull { idx, link ->
-            parseSingleNode(link, idx + 1, strictTlsVerify)
+        try {
+            lines.mapIndexedNotNull { idx, link ->
+                parseSingleNode(link, idx + 1, strictTlsVerify)
+            }
+        } finally {
+            queryCache.remove() // do not keep the last link's key material alive on this thread
         }
 
     private fun normalizeLegacyShadowsocksUri(link: String): String {
@@ -574,7 +583,7 @@ object ConfigGenerator {
         strictTlsVerify: Boolean
     ): JSONObject? {
         val obfs = getParam(uri, "obfs")?.lowercase()?.takeIf { it.isNotBlank() && it != "none" }
-        if (obfs != null && (obfs !in setOf("salamander", "gecko") || getParam(uri, "obfs-password").isNullOrEmpty())) {
+        if (obfs != null && (obfs !in hysteria2Obfs || getParam(uri, "obfs-password").isNullOrEmpty())) {
             return null
         }
 
@@ -624,7 +633,7 @@ object ConfigGenerator {
         val password = parts.getOrElse(1) { "" }
         if (!uuidRegex.matches(parts[0])) return null
         val congestion = getParam(uri, "congestion_control")
-            ?.takeIf { it in setOf("cubic", "new_reno", "bbr") } ?: "bbr"
+            ?.takeIf { it in tuicCongestionControls } ?: "bbr"
         val udpRelayMode = getParam(uri, "udp_relay_mode")
             ?.takeIf { it == "native" || it == "quic" } ?: "native"
 
@@ -721,7 +730,7 @@ object ConfigGenerator {
 
         val pluginParts = getParam(uri, "plugin")?.trim().orEmpty().split(";", limit = 2)
         val pluginName = pluginParts[0].trim().let { if (it == "simple-obfs") "obfs-local" else it }
-        if (pluginName !in setOf("", "obfs-local", "v2ray-plugin")) return null
+        if (pluginName !in shadowsocksPlugins) return null
 
         return JSONObject().apply {
             put("type", "shadowsocks")
@@ -748,7 +757,7 @@ object ConfigGenerator {
         val sni = getParam(uri, "sni")?.takeIf { it.isNotBlank() } ?: defaultServerName
         val fp = getParam(uri, "fp")?.lowercase()?.takeIf { it in utlsFingerprints } ?: "chrome"
         val alpnRaw = getParam(uri, "alpn")
-        val linkRequestsInsecure = listOf("insecure", "allowInsecure", "allow_insecure")
+        val linkRequestsInsecure = insecureParamKeys
             .any { getParam(uri, it) == "1" || getParam(uri, it).equals("true", ignoreCase = true) }
         val insecure = !isReality && !strictTlsVerify && linkRequestsInsecure
 
@@ -805,7 +814,7 @@ object ConfigGenerator {
             // Xray links often carry early data as "/path?ed=2048"; sing-box wants it as separate fields.
             var path = getParam(uri, "path") ?: "/"
             var earlyData = getParam(uri, "ed")?.toIntOrNull()
-            Regex("""\?ed=(\d+)$""").find(path)?.let {
+            earlyDataRegex.find(path)?.let {
                 earlyData = it.groupValues[1].toIntOrNull()
                 path = path.substring(0, it.range.first)
             }
@@ -839,16 +848,28 @@ object ConfigGenerator {
         else -> null
     }
 
-    private fun getParam(uri: Uri, key: String): String? {
-        val rawQuery = uri.encodedQuery ?: return null
+    private class QueryParams(val raw: String, val values: Map<String, String>)
+
+    // A link asks for ~10-20 parameters. Its query is split and decoded once and kept for the next
+    // lookups, instead of being re-split on each one. Links are parsed one after another per thread.
+    private val queryCache = ThreadLocal<QueryParams?>()
+
+    private fun splitQuery(rawQuery: String): QueryParams {
+        val values = HashMap<String, String>()
         for (pair in rawQuery.split("&")) {
             val eqIdx = pair.indexOf('=')
-            val rawKey = if (eqIdx >= 0) pair.substring(0, eqIdx) else pair
-            if (Uri.decode(rawKey) == key) {
-                return Uri.decode(if (eqIdx >= 0) pair.substring(eqIdx + 1) else "")
-            }
+            val key = Uri.decode(if (eqIdx >= 0) pair.substring(0, eqIdx) else pair)
+            // The first occurrence of a repeated key wins.
+            if (key !in values) values[key] = Uri.decode(if (eqIdx >= 0) pair.substring(eqIdx + 1) else "")
         }
-        return null
+        return QueryParams(rawQuery, values)
+    }
+
+    private fun getParam(uri: Uri, key: String): String? {
+        val rawQuery = uri.encodedQuery ?: return null
+        val params = queryCache.get()?.takeIf { it.raw == rawQuery }
+            ?: splitQuery(rawQuery).also { queryCache.set(it) }
+        return params.values[key]
     }
 
     private fun isIpLiteral(host: String): Boolean =
