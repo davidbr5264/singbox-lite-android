@@ -4,10 +4,29 @@ on:
   push:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      singbox_tag:
+        description: 'Exact sing-box tag to build (e.g. v1.14.10). Empty = latest stable of the tracked series.'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The release series this app is tested against. Bump it deliberately: 1.15 changes the
+  # libbox PlatformInterface (see README, "Upgrading the core").
+  SINGBOX_SERIES: 'v1.14.*'
+  SINGBOX_FALLBACK: 'v1.14.10'
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout App Repo
         uses: actions/checkout@v5
@@ -22,19 +41,38 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: '1.26.x'
-          cache: true
+          cache: false
 
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358'
 
-      - name: Resolve latest sing-box release
+      - name: Resolve sing-box release
         id: singbox
+        env:
+          INPUT_TAG: ${{ github.event.inputs.singbox_tag }}
         run: |
           set -euo pipefail
-          LATEST_TAG=$(git ls-remote --tags --refs https://github.com/SagerNet/sing-box.git 'v1.14.*' | awk -F/ '{print $NF}' | grep -vE 'alpha|beta|rc' | sort -V | tail -n1 || true)
-          echo "tag=${LATEST_TAG:-v1.14.9}" >> "$GITHUB_OUTPUT"
+          stable() { git ls-remote --tags --refs https://github.com/SagerNet/sing-box.git "$1" | awk -F/ '{print $NF}' | grep -vE 'alpha|beta|rc' | sort -V | tail -n1 || true; }
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG=$(stable "$SINGBOX_SERIES")
+            TAG="${TAG:-$SINGBOX_FALLBACK}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # Update check: tell the maintainer when a newer stable series exists.
+          NEWEST=$(stable 'v1.*')
+          if [ -n "$NEWEST" ] && [ "$(printf '%s\n%s\n' "$TAG" "$NEWEST" | sort -V | tail -n1)" != "$TAG" ]; then
+            echo "::notice title=Newer sing-box available::Building $TAG; latest stable is $NEWEST (see README, Upgrading the core)."
+          fi
+
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-${{ steps.singbox.outputs.tag }}
 
       - name: Cache libbox.aar
         id: libbox
@@ -87,15 +125,24 @@ jobs:
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
           KEYSTORE_FILE="$RUNNER_TEMP/release.p12" gradle assembleRelease
+          rm -f "$RUNNER_TEMP/release.p12"
+          for apk in app/build/outputs/apk/release/*-release.apk; do
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk" | head -n 3
+            ls -l "$apk"
+          done
 
       - name: Upload armeabi-v7a APK
         uses: actions/upload-artifact@v4
         with:
           name: singbox-lite-armeabi-v7a
           path: app/build/outputs/apk/release/app-armeabi-v7a-release.apk
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload arm64-v8a APK
         uses: actions/upload-artifact@v4
         with:
           name: singbox-lite-arm64-v8a
           path: app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          if-no-files-found: error
+          retention-days: 30

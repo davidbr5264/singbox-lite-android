@@ -61,7 +61,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val NOTIFICATION_ID = 1
         private const val DNS_TIMEOUT_SECONDS = 10L
         private const val RCODE_SERVFAIL = 2
-        private const val CORE_MEMORY_LIMIT_BYTES = 60L * 1024 * 1024 // 48 MiB soft limit
+        private const val CORE_MEMORY_LIMIT_BYTES = 60L * 1024 * 1024 // libbox applies 4/5 of it: 48 MiB Go heap soft limit
         private val ansiRegex = Regex("\u001B\\[[0-9;]*m")
         private val importantLevels = listOf("WARN", "ERROR", "FATAL", "PANIC")
 
@@ -314,7 +314,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             commandServer = server
             setRunningState(true)
             val activeLabel = selectedNode ?: "Auto"
-            appendLog("INFO: Tunnel active ($activeLabel | 48 MiB soft limit | TUN 1400 MTU).")
+            appendLog("INFO: Tunnel active ($activeLabel | sing-box ${Libbox.version()}).")
             updateNotification("Connected ($activeLabel)")
         } catch (e: Exception) {
             if (commandServer == null && localServer != null) {

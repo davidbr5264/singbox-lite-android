@@ -89,9 +89,10 @@ object ConfigGenerator {
                         put("172.18.0.1/30")
                     })
                     put("mtu", 1400)
-                    // libbox is built without gVisor. The system stack only works when this app's own
-                    // package is inside the VPN (see BoxVpnService.applyPerAppRouting).
-                    put("stack", "system")
+                    // No "stack": libbox is built without gVisor, so sing-box 1.14 resolves an unset stack
+                    // to "system" (verified in sing-tun), which only works while this app's own package is
+                    // inside the VPN (see BoxVpnService.applyPerAppRouting). From 1.15 an unset stack selects
+                    // sing-tun's built-in stack, and an explicit "stack" is deprecated (removed in 1.17).
                     put("auto_route", true)
                     put("udp_timeout", "45s")
                     // One UDP session per destination IP instead of per app socket. VoIP/WebRTC (WhatsApp,
@@ -584,6 +585,8 @@ object ConfigGenerator {
             put("server_port", port)
             put("password", password)
             applyDialOptions(isDomain = isDomain)
+            // Port hopping: mport=20000-30000 (or a comma list). server_port stays as the fallback.
+            parseHopPorts(getParam(uri, "mport"))?.let { put("server_ports", it) }
             if (obfs != null) {
                 put("obfs", JSONObject().apply {
                     put("type", obfs)
@@ -592,6 +595,20 @@ object ConfigGenerator {
             }
             put("tls", buildTlsBlock(uri, host, isReality = false, strictTlsVerify = strictTlsVerify, isQuic = true))
         }
+    }
+
+    /** "20000-30000,40000" -> ["20000:30000","40000:40000"]; null when absent or malformed (the node then uses its single port). */
+    private fun parseHopPorts(raw: String?): JSONArray? {
+        if (raw.isNullOrBlank()) return null
+        val ranges = JSONArray()
+        for (part in raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }) {
+            val bounds = part.split("-", ":").map { it.trim().toIntOrNull() }
+            val start = bounds.getOrNull(0) ?: return null
+            val end = if (bounds.size == 1) start else bounds.getOrNull(1) ?: return null
+            if (bounds.size > 2 || start !in 1..65535 || end !in 1..65535 || start > end) return null
+            ranges.put("$start:$end")
+        }
+        return ranges.takeIf { it.length() > 0 }
     }
 
     private fun parseTuic(
