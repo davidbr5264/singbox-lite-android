@@ -37,6 +37,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.PopupMenu
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -124,13 +125,13 @@ class MainActivity : Activity() {
 
     private lateinit var linkInput: EditText
     private lateinit var bannerView: TextView
-    private lateinit var strictTlsSwitch: Switch
     private lateinit var connectBtn: Button
-    private lateinit var perAppBtn: Button
-    private lateinit var bypassBtn: Button
-    private lateinit var lanBtn: Button
-    private lateinit var autoBtn: Button
-    private lateinit var profileBtn: Button
+    private lateinit var profileNameView: TextView
+    private lateinit var statusTitle: TextView
+    private lateinit var statusDetail: TextView
+    private lateinit var statusTimer: TextView
+    private var connectedSince = 0L
+    private var lanAddressText = ""
     private lateinit var realTestBtn: Button
     private lateinit var nodesHeaderRow: LinearLayout
     private lateinit var nodesTitleView: TextView
@@ -152,6 +153,14 @@ class MainActivity : Activity() {
             if (!isResumed || destroyed.get()) return
             refreshLogs()
             mainHandler.postDelayed(this, LOG_POLL_MS)
+        }
+    }
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            if (!isResumed || destroyed.get()) return
+            updateTimer()
+            mainHandler.postDelayed(this, 1000L)
         }
     }
 
@@ -252,16 +261,18 @@ class MainActivity : Activity() {
         refreshLogs()
         // The notification's "Turn off" button changes this behind the UI's back.
         autoConnect = SecureStorage.getAutoConnect(this)
-        autoBtn.text = autoSummary()
         autoPermissionView?.text = wifiAccessStatus()
         if (isRealTesting) applyRealResult() // the answer may have arrived while the app was in the background
         mainHandler.removeCallbacks(logPollRunnable)
         mainHandler.postDelayed(logPollRunnable, LOG_POLL_MS)
+        mainHandler.removeCallbacks(tickRunnable)
+        mainHandler.post(tickRunnable)
     }
 
     override fun onPause() {
         isResumed = false
         mainHandler.removeCallbacks(logPollRunnable)
+        mainHandler.removeCallbacks(tickRunnable)
         mainHandler.removeCallbacks(parseRunnable)
         persistLinksIfDirty()
         super.onPause()
@@ -322,8 +333,6 @@ class MainActivity : Activity() {
             cornerRadius = dp(radiusDp).toFloat()
         }
 
-    private lateinit var statusView: TextView
-
     private fun buildRootView(): View {
         @Suppress("DEPRECATION")
         window.statusBarColor = SURFACE
@@ -343,15 +352,77 @@ class MainActivity : Activity() {
             insets
         }
 
-        // App bar with live status
-        val bar = column(SURFACE)
-        bar.addView(label("sing-box Lite", 20f, TEXT_PRIMARY).apply { setTypeface(null, Typeface.BOLD) })
-        statusView = label("", 12.5f, TEXT_SECONDARY)
-        bar.addView(statusView)
+        // App bar: title and the overflow menu that holds every setting
+        val bar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(SURFACE)
+            setPadding(dp(16), dp(4), dp(4), dp(4))
+        }
+        bar.addView(
+            label("sing-box Lite", 20f, TEXT_PRIMARY).apply { setTypeface(null, Typeface.BOLD) },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val menuBtn = Button(this).apply {
+            text = "⋮"
+            textSize = 24f
+            background = null
+            setTextColor(TEXT_PRIMARY)
+            minWidth = 0
+            minimumWidth = dp(48)
+            contentDescription = "Menu"
+            setOnClickListener { showOverflowMenu(this) }
+        }
+        bar.addView(menuBtn)
         root.addView(bar)
 
-        // Home
+        // Home: profile, status, links
         val home = column(BG)
+        profileNameView = label(activeProfileName(), 16f, TEXT_PRIMARY).apply {
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val profileCard = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 12)
+            setPadding(dp(16), dp(12), dp(14), dp(12))
+            setOnClickListener { showProfilesDialog() }
+            addView(
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(label("PROFILE", 11f, TEXT_SECONDARY))
+                    addView(profileNameView)
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            addView(label("▾", 18f, TEXT_SECONDARY))
+        }
+        home.addView(profileCard, marginParams())
+
+        statusTitle = label("", 22f, TEXT_PRIMARY).apply {
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+        statusDetail = label("", 13f, TEXT_SECONDARY).apply {
+            gravity = Gravity.CENTER
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        statusTimer = label("", 14f, TEXT_SECONDARY).apply {
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+        }
+        val statusCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 12)
+            setPadding(dp(16), dp(20), dp(16), dp(20))
+            addView(statusTitle, marginParams())
+            addView(statusDetail, marginParams(top = 4))
+            addView(statusTimer, marginParams(top = 6))
+        }
+        home.addView(statusCard, marginParams(top = 12))
+
         linkInput = EditText(this).apply {
             hint = "Paste share links or a Base64 subscription"
             setHintTextColor(TEXT_SECONDARY)
@@ -375,44 +446,15 @@ class MainActivity : Activity() {
                 }
             })
         }
-        profileBtn = row(profileLabel()) { showProfilesDialog() }
-            .apply { background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 10) }
-        home.addView(profileBtn, marginParams(bottom = 10))
+        val linksHeader = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        linksHeader.addView(
+            label("SERVERS", 11f, TEXT_SECONDARY),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        linksHeader.addView(flatButton("Paste") { pasteLinks() }.apply { textSize = 12f; minWidth = 0; minimumWidth = 0 })
+        linksHeader.addView(flatButton("Clear") { clearLinkInput() }.apply { textSize = 12f; minWidth = 0; minimumWidth = 0 })
+        home.addView(linksHeader, marginParams(top = 12))
         home.addView(linkInput)
-        strictTlsSwitch = Switch(this).apply {
-            text = "Strict security"
-            setTextColor(TEXT_PRIMARY)
-            textSize = 14f
-            isChecked = strictTlsVerify
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            setOnCheckedChangeListener { _, checked ->
-                strictTlsVerify = checked
-                SecureStorage.setStrictTlsVerify(this@MainActivity, checked)
-                reparseNodes(initial = false)
-                setBanner(if (checked) "Strict security on. Reconnect to apply."
-                    else "Unencrypted and unverified links allowed. Reconnect to apply.", isError = !checked)
-            }
-        }
-        perAppBtn = row("Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}") { showPerAppDialog() }
-        bypassBtn = row("Bypass Domains (${bypassDomains.size})") { showBypassDomainsDialog() }
-        lanBtn = row(lanSummary()) { showLanShareDialog() }
-        autoBtn = row(autoSummary()) { showAutoConnectDialog() }
-        val group = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 10)
-            addView(strictTlsSwitch)
-            addView(divider())
-            addView(perAppBtn)
-            addView(divider())
-            addView(bypassBtn)
-            addView(divider())
-            addView(lanBtn)
-            addView(divider())
-            addView(autoBtn)
-        }
-        home.addView(group, marginParams(top = 12))
-        home.addView(flatButton("Wipe saved links and logs") { confirmWipe() }
-            .apply { setTextColor(ERROR_RED) }, marginParams(top = 8))
 
         // Servers
         val servers = column(BG)
@@ -434,7 +476,14 @@ class MainActivity : Activity() {
 
         // Log
         val log = column(BG)
-        log.addView(flatButton("Clear log") { clearLog() }.apply { gravity = Gravity.END })
+        val logHeader = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        logHeader.addView(
+            label("LOG", 11f, TEXT_SECONDARY),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        logHeader.addView(flatButton("Copy") { copyLog() }.apply { textSize = 12f; minWidth = 0; minimumWidth = 0 })
+        logHeader.addView(flatButton("Clear") { clearLog() }.apply { textSize = 12f; minWidth = 0; minimumWidth = 0 })
+        log.addView(logHeader)
         logsView = label("", 11.5f, TEXT_SECONDARY).apply {
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
@@ -449,15 +498,26 @@ class MainActivity : Activity() {
         }
         val tabs = LinearLayout(this).apply { setBackgroundColor(SURFACE) }
         val tabButtons = mutableListOf<Button>()
+        val tabIndicators = mutableListOf<View>()
         fun showTab(index: Int) {
             pages.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.GONE }
             tabButtons.forEachIndexed { i, b -> b.setTextColor(if (i == index) ACCENT_PURPLE else TEXT_SECONDARY) }
+            tabIndicators.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.INVISIBLE }
             emptyNodes.visibility = if (parsedNodes.isEmpty()) View.VISIBLE else View.GONE
         }
         listOf("Home", "Servers", "Log").forEachIndexed { i, name ->
-            val tab = flatButton(name) { showTab(i) }
+            val tab = flatButton(name) { showTab(i) }.apply { textSize = 14f }
+            val indicator = View(this).apply { setBackgroundColor(ACCENT_PURPLE) }
             tabButtons.add(tab)
-            tabs.addView(tab, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            tabIndicators.add(indicator)
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(tab, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                addView(indicator, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)).apply {
+                    setMargins(dp(28), 0, dp(28), 0)
+                })
+            }
+            tabs.addView(cell, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
         root.addView(tabs)
         pages.forEach { root.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)) }
@@ -472,14 +532,15 @@ class MainActivity : Activity() {
             isAllCaps = false
             stateListAnimator = null
             textSize = 17f
+            letterSpacing = 0.05f
             setTypeface(null, Typeface.BOLD)
             setOnClickListener {
                 if (isRunning) startService(BoxVpnService.stopIntent(this@MainActivity))
                 else connectWithValidation()
             }
         }
-        root.addView(connectBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54)).apply {
-            setMargins(dp(14), dp(8), dp(14), dp(12))
+        root.addView(connectBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)).apply {
+            setMargins(dp(16), dp(8), dp(16), dp(14))
         })
         showTab(0)
         return root
@@ -506,20 +567,6 @@ class MainActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
-    private fun row(value: String, onClick: () -> Unit) = flatButton(value, onClick).apply {
-        textSize = 14f
-        gravity = Gravity.CENTER_VERTICAL or Gravity.START
-        setTextColor(TEXT_PRIMARY)
-        minHeight = dp(52)
-        stateListAnimator = null
-        setPadding(dp(14), dp(10), dp(14), dp(10))
-    }
-
-    private fun divider() = View(this).apply {
-        setBackgroundColor(BORDER_MUTED)
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
-    }
-
     private fun clearLog() {
         VpnStateBridge.clearLogs(this)
         lastLogStamp = -1L
@@ -539,19 +586,102 @@ class MainActivity : Activity() {
     }
 
     private fun updateConnectionUi() {
-        val sharedAt = if (isRunning && lanShare.enabled) {
+        if (isRunning) {
+            if (connectedSince == 0L) connectedSince = VpnStateBridge.runningSince(this)
+        } else {
+            connectedSince = 0L
+        }
+        lanAddressText = if (isRunning && lanShare.enabled) {
             LanShare.localAddresses().joinToString { "$it:${lanShare.port}" }
         } else ""
-        statusView.text = when {
-            !isRunning -> "○ Disconnected"
-            sharedAt.isEmpty() -> "● Connected"
-            else -> "● Connected · LAN $sharedAt"
-        }
-        statusView.setTextColor(if (isRunning) PING_GREEN else TEXT_SECONDARY)
+        statusTitle.text = if (isRunning) "● Connected" else "○ Disconnected"
+        statusTitle.setTextColor(if (isRunning) PING_GREEN else TEXT_PRIMARY)
+        updateStatusDetail()
+        updateTimer()
         connectBtn.text = if (isRunning) "Disconnect" else "Connect"
         val color = if (isRunning) TEXT_PRIMARY else ACCENT_PURPLE
-        connectBtn.background = roundedBox(color, color, radiusDp = 6)
+        connectBtn.background = roundedBox(color, color, radiusDp = 28)
         connectBtn.setTextColor(SURFACE)
+    }
+
+    /** The node that is (or, when disconnected, would be) used, plus where LAN clients can connect. */
+    private fun updateStatusDetail() {
+        val active = when {
+            parsedNodes.isEmpty() -> "No servers yet. Paste a link below."
+            parsedNodes.size == 1 -> parsedNodes[0].displayName
+            else -> parsedNodes.firstOrNull { it.tag == selectedNodeTag }?.displayName ?: "Auto (lowest latency)"
+        }
+        statusDetail.text = if (lanAddressText.isEmpty()) active else "$active\nLAN $lanAddressText"
+    }
+
+    private fun updateTimer() {
+        if (!isRunning || connectedSince <= 0L) {
+            statusTimer.text = ""
+            return
+        }
+        val seconds = ((System.currentTimeMillis() - connectedSince) / 1000).coerceAtLeast(0)
+        statusTimer.text = "%02d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+
+    private fun showOverflowMenu(anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        popup.menu.apply {
+            add(0, 1, 0, "Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}")
+            add(0, 2, 1, "Bypass domains (${bypassDomains.size})")
+            add(0, 3, 2, lanSummary())
+            add(0, 4, 3, autoSummary())
+            add(0, 5, 4, "Strict security").apply {
+                isCheckable = true
+                isChecked = strictTlsVerify
+            }
+            add(0, 6, 5, "Wipe saved links and logs")
+        }
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> showPerAppDialog()
+                2 -> showBypassDomainsDialog()
+                3 -> showLanShareDialog()
+                4 -> showAutoConnectDialog()
+                5 -> setStrictTls(!strictTlsVerify)
+                6 -> confirmWipe()
+            }
+            true
+        }
+        popup.show()
+    }
+
+    private fun setStrictTls(checked: Boolean) {
+        strictTlsVerify = checked
+        SecureStorage.setStrictTlsVerify(this, checked)
+        reparseNodes(initial = false)
+        setBanner(
+            if (checked) "Strict security on. Reconnect to apply."
+            else "Unencrypted and unverified links allowed. Reconnect to apply.",
+            isError = !checked
+        )
+    }
+
+    private fun pasteLinks() {
+        val clip = getSystemService(ClipboardManager::class.java)?.primaryClip
+        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+        if (text.isNullOrEmpty()) {
+            setBanner("The clipboard is empty.", isError = true)
+            return
+        }
+        val current = linkInput.text.toString().trimEnd()
+        linkInput.setText(if (current.isEmpty()) text else "$current\n$text")
+        linkInput.setSelection(linkInput.text.length)
+    }
+
+    private fun clearLinkInput() {
+        if (linkInput.text.isNotEmpty()) linkInput.setText("")
+    }
+
+    private fun copyLog() {
+        val text = logsView.text.toString()
+        if (text.isBlank()) return
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("log", text))
+        Toast.makeText(this, "Log copied.", Toast.LENGTH_SHORT).show()
     }
 
     private fun reparseNodes(initial: Boolean) {
@@ -593,6 +723,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderNodeList() {
+        updateStatusDetail()
         nodesContainer.removeAllViews()
         if (parsedNodes.isEmpty()) {
             nodesHeaderRow.visibility = View.GONE
@@ -929,16 +1060,14 @@ class MainActivity : Activity() {
 
     // ---- Profiles ----------------------------------------------------------------------------------
 
-    private fun profileLabel(): String {
-        val name = profiles.firstOrNull { it.id == activeProfileId }?.name ?: SecureStorage.DEFAULT_PROFILE_NAME
-        return "Profile: $name  ▾"
-    }
+    private fun activeProfileName(): String =
+        profiles.firstOrNull { it.id == activeProfileId }?.name ?: SecureStorage.DEFAULT_PROFILE_NAME
 
     private fun refreshProfileList() {
         val state = SecureStorage.loadProfiles(this)
         profiles = state.profiles
         activeProfileId = state.activeId
-        profileBtn.text = profileLabel()
+        profileNameView.text = activeProfileName()
     }
 
     private fun showProfilesDialog() {
@@ -1192,7 +1321,6 @@ class MainActivity : Activity() {
         val updated = AutoConnect(onBoot, onWifi, AutoConnect.parseSsids(ssidText))
         SecureStorage.setAutoConnect(this, updated)
         autoConnect = updated
-        autoBtn.text = autoSummary()
         if (updated.onUntrustedWifi) {
             startForegroundService(BoxVpnService.watchIntent(this))
         } else {
@@ -1248,7 +1376,6 @@ class MainActivity : Activity() {
         val result = BypassDomains.parse(text)
         bypassDomains = result.domains
         SecureStorage.setBypassDomains(this, bypassDomains)
-        bypassBtn.text = "Bypass Domains (${bypassDomains.size})"
         if (isRunning && shareInput.isNotBlank()) {
             persistLinksIfDirty()
             startService(BoxVpnService.reloadIntent(this, strictTlsVerify, selectedNodeTag))
@@ -1357,7 +1484,6 @@ class MainActivity : Activity() {
             return
         }
         lanShare = share
-        lanBtn.text = lanSummary()
         if (isRunning && shareInput.isNotBlank()) {
             persistLinksIfDirty()
             startService(BoxVpnService.reloadIntent(this, strictTlsVerify, selectedNodeTag))
@@ -1560,7 +1686,6 @@ class MainActivity : Activity() {
                 perAppMode = draftMode
                 selectedPackages = draftSelected.toSet()
                 PerAppPrefs.saveSettings(this, perAppMode, selectedPackages)
-                perAppBtn.text = "Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}"
                 if (isRunning && shareInput.isNotBlank()) {
                     connectWithValidation()
                     setBanner("Per-app routing updated and tunnel restarted.")

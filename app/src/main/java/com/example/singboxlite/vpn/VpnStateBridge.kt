@@ -68,6 +68,14 @@ object VpnStateBridge {
         }
     }
 
+    /** When the tunnel came up (the state file is rewritten only then); 0 if unknown. */
+    fun runningSince(context: Context): Long =
+        runCatching { File(context.filesDir, STATE_FILE_NAME).lastModified() }.getOrDefault(0L)
+
+    /** When the tunnel came up (the state file is rewritten only then); 0 if unknown. */
+    fun runningSince(context: Context): Long =
+        runCatching { File(context.filesDir, STATE_FILE_NAME).lastModified() }.getOrDefault(0L)
+
     /** The raw flag: still "1" after a crash, unlike [isRunning], which also needs a live VPN network. */
     fun wasRunning(context: Context): Boolean = runCatching {
         File(context.filesDir, STATE_FILE_NAME).readText().trim() == "1"
