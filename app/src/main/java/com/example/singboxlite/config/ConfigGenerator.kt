@@ -4,6 +4,7 @@ import android.net.Uri
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 
 data class NodeSummary(
     val tag: String,
@@ -11,7 +12,10 @@ data class NodeSummary(
     val protocol: String,
     val server: String,
     val port: Int
-)
+) {
+    /** Runs over UDP/QUIC, so a TCP connect to its port says nothing about it. */
+    val usesUdp: Boolean get() = protocol == "HY2" || protocol == "TUIC"
+}
 
 data class BuildResult(val json: String, val skippedLinks: Int)
 
@@ -448,8 +452,10 @@ object ConfigGenerator {
 
     private fun parseLines(lines: List<String>, strictTlsVerify: Boolean): List<ParsedNode> =
         try {
+            // The same link twice would give two outbounds with one tag, which sing-box refuses to start.
+            val seenTags = HashSet<String>()
             lines.mapIndexedNotNull { idx, link ->
-                parseSingleNode(link, idx + 1, strictTlsVerify)
+                parseSingleNode(link, idx + 1, strictTlsVerify)?.takeIf { seenTags.add(it.summary.tag) }
             }
         } finally {
             queryCache.remove() // do not keep the last link's key material alive on this thread
@@ -500,7 +506,9 @@ object ConfigGenerator {
         // Decode exactly once: userInfo and fragment are already decoded, so decoding them again corrupts '%'.
         val userInfo = Uri.decode(uri.encodedUserInfo.orEmpty())
         val displayName = uri.fragment?.takeIf { it.isNotBlank() } ?: "$scheme-$index"
-        val tag = "$displayName (#$index)"
+        // Derived from the link, not from its position: deleting or reordering other links keeps this
+        // node's selection and test results.
+        val tag = "$displayName [${linkId(rawLink)}]"
         val domainHost = host.takeIf { !isIpLiteral(it) }
         val isDomain = domainHost != null
 
@@ -870,6 +878,12 @@ object ConfigGenerator {
         val params = queryCache.get()?.takeIf { it.raw == rawQuery }
             ?: splitQuery(rawQuery).also { queryCache.set(it) }
         return params.values[key]
+    }
+
+    private fun linkId(link: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(link.trim().substringBefore('#').toByteArray(Charsets.UTF_8))
+        return digest.take(3).joinToString("") { "%02x".format(it) }
     }
 
     private fun isIpLiteral(host: String): Boolean =

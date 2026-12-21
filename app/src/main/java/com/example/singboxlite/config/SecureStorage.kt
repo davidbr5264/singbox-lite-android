@@ -8,25 +8,49 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.RandomAccessFile
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.SecureRandom
+import java.security.UnrecoverableKeyException
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+/**
+ * Small settings live in one JSON file. The links of each profile are encrypted into a file of their
+ * own, so that reading a setting never parses a large subscription and typing in the link box rewrites
+ * only that profile's file.
+ */
 object SecureStorage {
     private const val LEGACY_PREFS_NAME = "singbox_prefs"
     private const val STATE_FILE_NAME = "app_state_v1.json"
     private const val LOCK_FILE_NAME = "app_state_v1.lock"
+    private const val PROFILE_DIR = "profiles"
 
     private const val KEY_ALIAS = "singbox_lite_aes256_gcm_v1"
-    private const val KEY_ENCRYPTED_LINKS = "enc_last_links_v1"
+    private const val KEY_ENCRYPTED_LINKS = "enc_last_links_v1" // before profiles: base64 inside the state file
     private const val LEGACY_PLAINTEXT_KEY = "last_links"
     private const val KEY_STRICT_TLS = "strict_tls_verify"
-    private const val KEY_SELECTED_NODE = "selected_node_tag"
+    private const val KEY_SELECTED_NODE = "selected_node_tag" // before profiles: one selection for everything
     private const val KEY_PER_APP_MODE = "per_app_mode"
     private const val KEY_PER_APP_PACKAGES = "per_app_packages"
     private const val KEY_BYPASS_DOMAINS = "bypass_domains"
+
+    private const val KEY_PROFILES = "profiles"
+    private const val KEY_ACTIVE_PROFILE = "active_profile"
+    private const val PROFILE_ID = "id"
+    private const val PROFILE_NAME = "name"
+    private const val PROFILE_SELECTED = "sel"
+    const val DEFAULT_PROFILE_NAME = "Default"
+    const val MAX_PROFILES = 20
+    private const val MAX_PROFILE_NAME = 40
+    private val profileIdRegex = Regex("[0-9a-f]{8}")
+
+    private const val KEY_AUTO_BOOT = "auto_boot"
+    private const val KEY_AUTO_WIFI = "auto_untrusted_wifi"
+    private const val KEY_AUTO_SSIDS = "auto_trusted_ssids"
 
     private const val KEY_LAN_ENABLED = "lan_share_enabled"
     private const val KEY_LAN_PORT = "lan_share_port"
@@ -44,6 +68,7 @@ object SecureStorage {
 
     private fun stateFile(context: Context): File = File(context.filesDir, STATE_FILE_NAME)
     private fun lockFile(context: Context): File = File(context.filesDir, LOCK_FILE_NAME)
+    private fun blobFile(context: Context, id: String): File = File(File(context.filesDir, PROFILE_DIR), "$id.bin")
 
     private val stateMutex = Any()
 
@@ -59,6 +84,7 @@ object SecureStorage {
                     } else {
                         migrateFromLegacyPrefs(context)
                     }
+                    if (ensureProfiles(context, obj)) writeStateAtomic(context, obj)
                     block(obj)
                 }
             }
@@ -77,6 +103,17 @@ object SecureStorage {
         tmp.writeText(obj.toString(), Charsets.UTF_8)
         if (!tmp.renameTo(target)) {
             target.writeText(obj.toString(), Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    private fun writeBlob(context: Context, id: String, bytes: ByteArray) {
+        val dir = File(context.filesDir, PROFILE_DIR).apply { mkdirs() }
+        val target = File(dir, "$id.bin")
+        val tmp = File(dir, "$id.bin.${android.os.Process.myPid()}.tmp")
+        tmp.writeBytes(bytes)
+        if (!tmp.renameTo(target)) {
+            target.writeBytes(bytes)
             tmp.delete()
         }
     }
@@ -102,6 +139,8 @@ object SecureStorage {
         writeStateAtomic(context, obj)
         return obj
     }
+
+    // ---- Keystore ---------------------------------------------------------------------------------
 
     @Synchronized
     private fun getOrCreateKey(forceRegenerate: Boolean = false): SecretKey {
@@ -147,8 +186,7 @@ object SecureStorage {
         }
     }
 
-    private fun decrypt(encoded: String): String {
-        val combined = Base64.decode(encoded, Base64.NO_WRAP)
+    private fun decryptBytes(combined: ByteArray): String {
         if (combined.size <= IV_LENGTH_BYTES) return ""
         val cipher = Cipher.getInstance(TRANSFORMATION).apply {
             init(
@@ -160,6 +198,136 @@ object SecureStorage {
         return String(cipher.doFinal(combined, IV_LENGTH_BYTES, combined.size - IV_LENGTH_BYTES), Charsets.UTF_8)
     }
 
+    private fun decrypt(encoded: String): String = decryptBytes(Base64.decode(encoded, Base64.NO_WRAP))
+
+    /** True when the data can never be read again with this device's key (as opposed to a passing Keystore error). */
+    private fun isKeyLoss(error: Throwable): Boolean =
+        error is BadPaddingException || error is InvalidKeyException || error is UnrecoverableKeyException
+
+    // ---- Profiles ---------------------------------------------------------------------------------
+
+    private fun readProfiles(obj: JSONObject): List<Profile> {
+        val arr = obj.optJSONArray(KEY_PROFILES) ?: return emptyList()
+        val result = ArrayList<Profile>(arr.length())
+        for (i in 0 until arr.length()) {
+            val p = arr.optJSONObject(i) ?: continue
+            val id = p.optString(PROFILE_ID, "")
+            if (!profileIdRegex.matches(id)) continue
+            result.add(Profile(id, p.optString(PROFILE_NAME, "").ifBlank { DEFAULT_PROFILE_NAME }))
+        }
+        return result
+    }
+
+    private fun activeId(obj: JSONObject): String {
+        val all = readProfiles(obj)
+        val wanted = obj.optString(KEY_ACTIVE_PROFILE, "")
+        return all.firstOrNull { it.id == wanted }?.id ?: all.first().id // ensureProfiles keeps the list non-empty
+    }
+
+    private fun profileJson(obj: JSONObject, id: String): JSONObject? {
+        val arr = obj.optJSONArray(KEY_PROFILES) ?: return null
+        for (i in 0 until arr.length()) {
+            val p = arr.optJSONObject(i)
+            if (p != null && p.optString(PROFILE_ID, "") == id) return p
+        }
+        return null
+    }
+
+    private fun newProfileId(taken: Set<String>): String {
+        val random = SecureRandom()
+        while (true) {
+            val id = "%08x".format(random.nextInt())
+            if (id !in taken) return id
+        }
+    }
+
+    private fun cleanName(raw: String, fallback: String): String =
+        raw.trim().replace(Regex("\\s+"), " ").take(MAX_PROFILE_NAME).ifEmpty { fallback }
+
+    /** Creates the first profile (adopting links stored by earlier versions). Returns true when it changed the state. */
+    private fun ensureProfiles(context: Context, obj: JSONObject): Boolean {
+        if (readProfiles(obj).isNotEmpty()) return false
+        val id = newProfileId(emptySet())
+        val legacyEncoded = obj.optString(KEY_ENCRYPTED_LINKS, "")
+        val legacyPlain = obj.optString(LEGACY_PLAINTEXT_KEY, "")
+        val blob: ByteArray? = when {
+            legacyEncoded.isNotBlank() -> runCatching { Base64.decode(legacyEncoded, Base64.NO_WRAP) }.getOrNull()
+            legacyPlain.isNotBlank() -> runCatching { encryptBytes(legacyPlain.trim().toByteArray(Charsets.UTF_8)) }.getOrNull()
+            else -> null
+        }
+        if (blob != null && blob.isNotEmpty()) writeBlob(context, id, blob)
+        val profile = JSONObject().put(PROFILE_ID, id).put(PROFILE_NAME, DEFAULT_PROFILE_NAME)
+        obj.optString(KEY_SELECTED_NODE, "").takeIf { it.isNotBlank() }?.let { profile.put(PROFILE_SELECTED, it) }
+        obj.put(KEY_PROFILES, JSONArray().put(profile))
+        obj.put(KEY_ACTIVE_PROFILE, id)
+        obj.remove(KEY_ENCRYPTED_LINKS)
+        obj.remove(LEGACY_PLAINTEXT_KEY)
+        obj.remove(KEY_SELECTED_NODE)
+        return true
+    }
+
+    fun loadProfiles(context: Context): ProfileState = withStateLock(context) { obj ->
+        ProfileState(readProfiles(obj), activeId(obj))
+    }
+
+    fun setActiveProfile(context: Context, id: String): Boolean = withStateLock(context) { obj ->
+        if (readProfiles(obj).none { it.id == id }) {
+            false
+        } else {
+            obj.put(KEY_ACTIVE_PROFILE, id)
+            writeStateAtomic(context, obj)
+            true
+        }
+    }
+
+    /** Adds an empty profile (not activated). Null when the limit is reached. */
+    fun addProfile(context: Context, name: String): Profile? = withStateLock(context) { obj ->
+        val existing = readProfiles(obj)
+        if (existing.size >= MAX_PROFILES) {
+            null
+        } else {
+            val profile = Profile(
+                newProfileId(existing.mapTo(HashSet()) { it.id }),
+                cleanName(name, "Profile ${existing.size + 1}")
+            )
+            val arr = obj.optJSONArray(KEY_PROFILES) ?: JSONArray().also { obj.put(KEY_PROFILES, it) }
+            arr.put(JSONObject().put(PROFILE_ID, profile.id).put(PROFILE_NAME, profile.name))
+            writeStateAtomic(context, obj)
+            profile
+        }
+    }
+
+    fun renameProfile(context: Context, id: String, name: String) {
+        updateState(context) { obj ->
+            profileJson(obj, id)?.put(PROFILE_NAME, cleanName(name, DEFAULT_PROFILE_NAME))
+        }
+    }
+
+    /** Deletes a profile and its links. Returns the active profile's id afterwards, or null if it was the last one. */
+    fun deleteProfile(context: Context, id: String): String? = withStateLock(context) { obj ->
+        val all = readProfiles(obj)
+        if (all.size <= 1 || all.none { it.id == id }) {
+            null
+        } else {
+            val wasActive = activeId(obj) == id
+            val kept = JSONArray()
+            val arr = obj.optJSONArray(KEY_PROFILES)
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val p = arr.optJSONObject(i) ?: continue
+                    if (p.optString(PROFILE_ID, "") != id) kept.put(p)
+                }
+            }
+            obj.put(KEY_PROFILES, kept)
+            if (wasActive) obj.put(KEY_ACTIVE_PROFILE, all.first { it.id != id }.id)
+            writeStateAtomic(context, obj)
+            runCatching { blobFile(context, id).delete() }
+            activeId(obj)
+        }
+    }
+
+    // ---- Settings ---------------------------------------------------------------------------------
+
     /** Everything except the links, read in one pass. */
     data class Settings(
         val strictTlsVerify: Boolean,
@@ -167,7 +335,8 @@ object SecureStorage {
         val perAppMode: PerAppMode,
         val perAppPackages: Set<String>,
         val bypassDomains: List<String>,
-        val lanShare: LanShare
+        val lanShare: LanShare,
+        val autoConnect: AutoConnect
     )
 
     /**
@@ -177,13 +346,17 @@ object SecureStorage {
     fun loadSettings(context: Context): Settings = withStateLock(context) { obj ->
         Settings(
             strictTlsVerify = obj.optBoolean(KEY_STRICT_TLS, true),
-            selectedNodeTag = obj.optString(KEY_SELECTED_NODE, "").takeIf { it.isNotBlank() },
+            selectedNodeTag = readSelectedNode(obj),
             perAppMode = PerAppMode.fromName(obj.optString(KEY_PER_APP_MODE, "").takeIf { it.isNotBlank() }),
             perAppPackages = readPerAppPackages(obj),
-            bypassDomains = readBypassDomains(obj),
-            lanShare = readLanShare(obj)
+            bypassDomains = readStringList(obj, KEY_BYPASS_DOMAINS),
+            lanShare = readLanShare(obj),
+            autoConnect = readAutoConnect(obj)
         )
     }
+
+    private fun readSelectedNode(obj: JSONObject): String? =
+        profileJson(obj, activeId(obj))?.optString(PROFILE_SELECTED, "")?.takeIf { it.isNotBlank() }
 
     private fun readLanShare(obj: JSONObject): LanShare = LanShare(
         enabled = obj.optBoolean(KEY_LAN_ENABLED, false),
@@ -194,8 +367,14 @@ object SecureStorage {
         password = runCatching { decrypt(obj.optString(KEY_LAN_PASSWORD, "")) }.getOrDefault("")
     )
 
-    private fun readBypassDomains(obj: JSONObject): List<String> {
-        val arr = obj.optJSONArray(KEY_BYPASS_DOMAINS) ?: return emptyList()
+    private fun readAutoConnect(obj: JSONObject): AutoConnect = AutoConnect(
+        onBoot = obj.optBoolean(KEY_AUTO_BOOT, false),
+        onUntrustedWifi = obj.optBoolean(KEY_AUTO_WIFI, false),
+        trustedSsids = readStringList(obj, KEY_AUTO_SSIDS)
+    )
+
+    private fun readStringList(obj: JSONObject, key: String): List<String> {
+        val arr = obj.optJSONArray(key) ?: return emptyList()
         return (0 until arr.length()).map { arr.optString(it, "") }.filter { it.isNotBlank() }
     }
 
@@ -205,6 +384,16 @@ object SecureStorage {
             for (i in 0 until arr.length()) {
                 arr.optString(i, "").takeIf { it.isNotBlank() }?.let(::add)
             }
+        }
+    }
+
+    fun getAutoConnect(context: Context): AutoConnect = withStateLock(context) { obj -> readAutoConnect(obj) }
+
+    fun setAutoConnect(context: Context, value: AutoConnect) {
+        updateState(context) { obj ->
+            obj.put(KEY_AUTO_BOOT, value.onBoot)
+            obj.put(KEY_AUTO_WIFI, value.onUntrustedWifi)
+            obj.put(KEY_AUTO_SSIDS, JSONArray().apply { value.trustedSsids.forEach { put(it) } })
         }
     }
 
@@ -221,6 +410,8 @@ object SecureStorage {
         }
     }
 
+    // ---- Links of the active profile --------------------------------------------------------------
+
     fun saveLinks(context: Context, rawLinks: String) {
         val trimmed = rawLinks.trim()
         if (trimmed.isEmpty()) {
@@ -235,59 +426,60 @@ object SecureStorage {
                 encryptBytes(plain)
             }
 
-        updateState(context) { obj ->
-            obj.put(KEY_ENCRYPTED_LINKS, Base64.encodeToString(combined, Base64.NO_WRAP))
-            obj.remove(LEGACY_PLAINTEXT_KEY)
-        }
+        withStateLock(context) { obj -> writeBlob(context, activeId(obj), combined) }
     }
 
     fun loadLinks(context: Context): String = withStateLock(context) { obj ->
-        val legacy = obj.optString(LEGACY_PLAINTEXT_KEY, "")
-        if (legacy.isNotBlank()) {
-            val plain = legacy.trim().toByteArray(Charsets.UTF_8)
-            val combined = runCatching { encryptBytes(plain) }.getOrElse {
+        val file = blobFile(context, activeId(obj))
+        if (!file.isFile || file.length() == 0L) return@withStateLock ""
+
+        runCatching { decryptBytes(file.readBytes()) }.getOrElse { error ->
+            if (isKeyLoss(error)) {
+                // The Keystore key is gone, so the links of every profile are unreadable.
                 getOrCreateKey(forceRegenerate = true)
-                encryptBytes(plain)
+                wipeAllLinksLocked(context, obj)
+                writeStateAtomic(context, obj)
             }
-            obj.put(KEY_ENCRYPTED_LINKS, Base64.encodeToString(combined, Base64.NO_WRAP))
-            obj.remove(LEGACY_PLAINTEXT_KEY)
-            writeStateAtomic(context, obj)
-            return@withStateLock legacy.trim()
-        }
-
-        val encoded = obj.optString(KEY_ENCRYPTED_LINKS, "")
-        if (encoded.isBlank()) return@withStateLock ""
-
-        runCatching { decrypt(encoded) }.getOrElse {
-            getOrCreateKey(forceRegenerate = true)
-            obj.remove(KEY_ENCRYPTED_LINKS)
-            obj.remove(LEGACY_PLAINTEXT_KEY)
-            obj.remove(KEY_SELECTED_NODE)
-            writeStateAtomic(context, obj)
             ""
         }
     }
 
     fun hasSavedLinks(context: Context): Boolean = withStateLock(context) { obj ->
-        obj.optString(KEY_ENCRYPTED_LINKS, "").isNotBlank() ||
-            obj.optString(LEGACY_PLAINTEXT_KEY, "").isNotBlank()
+        val file = blobFile(context, activeId(obj))
+        file.isFile && file.length() > 0L
     }
 
+    /** Wipes the links (and node selection) of the active profile. */
     fun wipeLinks(context: Context) {
-        updateState(context) { obj ->
-            obj.remove(KEY_ENCRYPTED_LINKS)
-            obj.remove(LEGACY_PLAINTEXT_KEY)
-            obj.remove(KEY_SELECTED_NODE)
+        withStateLock(context) { obj ->
+            val id = activeId(obj)
+            runCatching { blobFile(context, id).delete() }
+            profileJson(obj, id)?.remove(PROFILE_SELECTED)
+            writeStateAtomic(context, obj)
         }
     }
 
-    fun getSelectedNodeTag(context: Context): String? = withStateLock(context) { obj ->
-        obj.optString(KEY_SELECTED_NODE, "").takeIf { it.isNotBlank() }
+    /** Wipes the links of every profile; the profiles themselves stay. */
+    fun wipeAllLinks(context: Context) {
+        withStateLock(context) { obj ->
+            wipeAllLinksLocked(context, obj)
+            writeStateAtomic(context, obj)
+        }
     }
+
+    private fun wipeAllLinksLocked(context: Context, obj: JSONObject) {
+        for (profile in readProfiles(obj)) {
+            runCatching { blobFile(context, profile.id).delete() }
+            profileJson(obj, profile.id)?.remove(PROFILE_SELECTED)
+        }
+    }
+
+    fun getSelectedNodeTag(context: Context): String? = withStateLock(context) { obj -> readSelectedNode(obj) }
 
     fun setSelectedNodeTag(context: Context, tag: String?) {
         updateState(context) { obj ->
-            if (tag.isNullOrBlank()) obj.remove(KEY_SELECTED_NODE) else obj.put(KEY_SELECTED_NODE, tag)
+            val profile = profileJson(obj, activeId(obj))
+            if (tag.isNullOrBlank()) profile?.remove(PROFILE_SELECTED) else profile?.put(PROFILE_SELECTED, tag)
         }
     }
 
@@ -301,7 +493,7 @@ object SecureStorage {
         }
     }
 
-    fun getBypassDomains(context: Context): List<String> = withStateLock(context) { obj -> readBypassDomains(obj) }
+    fun getBypassDomains(context: Context): List<String> = withStateLock(context) { obj -> readStringList(obj, KEY_BYPASS_DOMAINS) }
 
     fun setBypassDomains(context: Context, domains: List<String>) {
         updateState(context) { obj ->

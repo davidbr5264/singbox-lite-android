@@ -4,9 +4,12 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.annotation.TargetApi
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.DnsResolver
@@ -26,9 +29,11 @@ import android.service.quicksettings.TileService
 import android.system.OsConstants
 import com.example.singboxlite.MainActivity
 import com.example.singboxlite.R
+import com.example.singboxlite.config.AutoConnect
 import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.PerAppMode
 import com.example.singboxlite.config.SecureStorage
+import com.example.singboxlite.config.WifiNames
 import io.nekohasekai.libbox.*
 import java.io.File
 import java.net.Inet4Address
@@ -52,12 +57,18 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
         const val ACTION_RELOAD = "ACTION_RELOAD"
+        const val ACTION_URL_TEST = "ACTION_URL_TEST"
+        const val ACTION_WATCH = "ACTION_WATCH"
+        const val ACTION_AUTO_SYNC = "ACTION_AUTO_SYNC"
+        const val ACTION_AUTO_OFF = "ACTION_AUTO_OFF"
         const val EXTRA_STRICT_TLS = "EXTRA_STRICT_TLS"
         const val EXTRA_SELECTED_NODE = "EXTRA_SELECTED_NODE"
         const val EXTRA_PER_APP_MODE = "EXTRA_PER_APP_MODE"
         const val EXTRA_PER_APP_PACKAGES = "EXTRA_PER_APP_PACKAGES"
         private const val CHANNEL_ID = "singbox_vpn_channel"
         private const val NOTIFICATION_ID = 1
+        private const val WATCH_STATUS = "Auto-connect: waiting for an untrusted Wi-Fi"
+        private const val WATCH_DEBOUNCE_MS = 1_500L
         private const val DNS_TIMEOUT_SECONDS = 10L
         private const val RCODE_SERVFAIL = 2
         private const val CORE_MEMORY_LIMIT_BYTES = 60L * 1024 * 1024 // libbox applies 4/5 of it: 48 MiB Go heap soft limit
@@ -90,6 +101,21 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         fun stopIntent(context: Context): Intent =
             Intent(context, BoxVpnService::class.java).apply { action = ACTION_STOP }
+
+        /** Starts with the saved settings: no extras, so the service reads everything from storage. */
+        fun autoStartIntent(context: Context): Intent =
+            Intent(context, BoxVpnService::class.java).apply { action = ACTION_START }
+
+        fun urlTestIntent(context: Context): Intent =
+            Intent(context, BoxVpnService::class.java).apply { action = ACTION_URL_TEST }
+
+        /** Use with startForegroundService: keeps the service alive to watch for untrusted Wi-Fi. */
+        fun watchIntent(context: Context): Intent =
+            Intent(context, BoxVpnService::class.java).apply { action = ACTION_WATCH }
+
+        /** Use with startService: re-reads the auto-connect settings (e.g. after they were switched off). */
+        fun autoSyncIntent(context: Context): Intent =
+            Intent(context, BoxVpnService::class.java).apply { action = ACTION_AUTO_SYNC }
     }
 
     private val coreExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
@@ -123,6 +149,32 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var storedPerAppPackages: Set<String> = emptySet()
     private var contentIntent: PendingIntent? = null
     private var disconnectAction: Notification.Action? = null
+    private var autoOffAction: Notification.Action? = null
+
+    // Auto-connect. The watcher keeps this service in the foreground while the tunnel is down.
+    @Volatile
+    private var tunnelWanted = false
+    @Volatile
+    private var autoStarted = false
+    @Volatile
+    private var watchWanted = false
+    @Volatile
+    private var autoConnectCfg = AutoConnect()
+    @Volatile
+    private var wifiNetwork: Network? = null
+    @Volatile
+    private var wifiSsid: String? = null
+    @Volatile
+    private var suppressedHandle = 0L
+    private var watchCallback: ConnectivityManager.NetworkCallback? = null
+    private val networkHandler by lazy { Handler(networkThread.value.looper) }
+    private val autoEvalRunnable = Runnable { evaluateAuto() }
+
+    private val latencyBusy = AtomicBoolean(false)
+    private val latencyExecutorLazy = lazy {
+        Executors.newSingleThreadExecutor { r -> Thread(r, "sb-latency").apply { isDaemon = true } }
+    }
+    private var idleReceiver: BroadcastReceiver? = null
     private val ifIndexCache = ConcurrentHashMap<String, Int>()
 
     override fun onCreate() {
@@ -151,10 +203,23 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             "Disconnect",
             stopPendingIntent
         ).build()
+        val autoOffPendingIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, BoxVpnService::class.java).apply { action = ACTION_AUTO_OFF },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        autoOffAction = Notification.Action.Builder(
+            null,
+            "Turn off",
+            autoOffPendingIntent
+        ).build()
     }
 
-    private fun enterForeground(status: String) {
-        val notification = buildNotification(status)
+    private fun tunnelActive(): Boolean = tunnelWanted || commandServer != null
+
+    private fun enterForeground(status: String, watching: Boolean = false) {
+        val notification = buildNotification(status, watching)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -173,6 +238,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         lanSharingEnabled = lanShare.enabled
         storedPerAppMode = settings.perAppMode
         storedPerAppPackages = settings.perAppPackages
+        autoConnectCfg = settings.autoConnect
+        watchWanted = settings.autoConnect.onUntrustedWifi
         val strictTls = intent?.getBooleanExtra(EXTRA_STRICT_TLS, settings.strictTlsVerify) ?: settings.strictTlsVerify
         val selectedNode = intent?.getStringExtra(EXTRA_SELECTED_NODE) ?: settings.selectedNodeTag
         val result = ConfigGenerator.buildConfigFromInput(
@@ -183,36 +250,47 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             lanShare = lanShare
         )
         File(filesDir, "cache.db").delete() // DNS history written by earlier versions
-        if (result.skippedLinks > 0) appendLog("WARN: Skipped ${result.skippedLinks} invalid or unsupported link(s).")
+        if (result.skippedLinks > 0) appendLog("WARN: Skipped ${result.skippedLinks} invalid, unsupported or duplicate link(s).")
         if (lanShare.enabled && !lanShare.requireAuth) appendLog("WARN: LAN sharing has no password.")
         return result.json to selectedNode
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START, SERVICE_INTERFACE, null -> {
-                enterForeground("Connecting...")
-                val gen = sessionGeneration.incrementAndGet()
-                pendingPerAppMode = intent?.getStringExtra(EXTRA_PER_APP_MODE)?.let(PerAppMode::fromName)
-                pendingPerAppPackages = intent?.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
-                VpnStateBridge.clearLogs(this)
-
+            ACTION_START, SERVICE_INTERFACE -> beginStart(intent, null)
+            null -> {
+                // The system restarted the service after killing its process.
+                if (VpnStateBridge.wasRunning(this)) {
+                    beginStart(null, null)
+                } else {
+                    enterForeground(WATCH_STATUS, watching = true)
+                    syncAutoConnect()
+                }
+            }
+            ACTION_WATCH -> {
+                // Must reach startForeground whenever it was started with startForegroundService.
+                if (tunnelActive()) {
+                    enterForeground(lastNotificationStatus.ifEmpty { "Connected" })
+                } else {
+                    enterForeground(WATCH_STATUS, watching = true)
+                }
+                syncAutoConnect()
+            }
+            ACTION_AUTO_SYNC -> syncAutoConnect()
+            ACTION_AUTO_OFF -> {
                 if (!coreExecutor.isShutdown) {
-                    // Keystore decryption and link parsing stay off the main thread.
                     coreExecutor.execute {
-                        if (sessionGeneration.get() != gen || isDestroying.get()) return@execute
-                        withStartupWakeLock("singbox:start") {
-                            val (configJson, selectedNode) = runCatching { buildConfigForIntent(intent) }
-                                .getOrElse {
-                                    appendLog("FATAL: ${it.message}")
-                                    if (sessionGeneration.get() == gen) stopCore(asyncClose = false)
-                                    return@withStartupWakeLock
-                                }
-                            startCore(gen, configJson, selectedNode)
+                        runCatching {
+                            SecureStorage.setAutoConnect(
+                                this,
+                                SecureStorage.getAutoConnect(this).copy(onUntrustedWifi = false)
+                            )
                         }
+                        applyAutoConnectSettings()
                     }
                 }
             }
+            ACTION_URL_TEST -> runLatencyTest()
             ACTION_RELOAD -> {
                 val server = commandServer ?: return START_STICKY
                 val gen = sessionGeneration.get()
@@ -249,6 +327,199 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         return START_STICKY
     }
 
+    /** [autoReason] is logged for starts the user did not press; null for a normal start. */
+    private fun beginStart(intent: Intent?, autoReason: String?) {
+        enterForeground("Connecting...")
+        tunnelWanted = true
+        autoStarted = autoReason != null
+        val gen = sessionGeneration.incrementAndGet()
+        pendingPerAppMode = intent?.getStringExtra(EXTRA_PER_APP_MODE)?.let(PerAppMode::fromName)
+        pendingPerAppPackages = intent?.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
+        VpnStateBridge.clearLogs(this)
+        autoReason?.let { appendLog(it) }
+
+        if (!coreExecutor.isShutdown) {
+            // Keystore decryption and link parsing stay off the main thread.
+            coreExecutor.execute {
+                if (sessionGeneration.get() != gen || isDestroying.get()) return@execute
+                withStartupWakeLock("singbox:start") {
+                    val (configJson, selectedNode) = runCatching { buildConfigForIntent(intent) }
+                        .getOrElse {
+                            appendLog("FATAL: ${it.message}")
+                            if (sessionGeneration.get() == gen) stopCore(asyncClose = false)
+                            return@withStartupWakeLock
+                        }
+                    if (watchWanted) startWatching()
+                    startCore(gen, configJson, selectedNode)
+                }
+            }
+        }
+    }
+
+    // ---- Auto-connect ------------------------------------------------------------------------------
+
+    private fun syncAutoConnect() {
+        if (!coreExecutor.isShutdown) coreExecutor.execute { applyAutoConnectSettings() }
+    }
+
+    private fun applyAutoConnectSettings() {
+        if (isDestroying.get()) return
+        val cfg = runCatching { SecureStorage.getAutoConnect(this) }.getOrDefault(AutoConnect())
+        autoConnectCfg = cfg
+        watchWanted = cfg.onUntrustedWifi
+        if (watchWanted) {
+            startWatching()
+            if (!tunnelActive()) enterForeground(WATCH_STATUS, watching = true)
+            scheduleAutoEvaluation(0L)
+        } else {
+            stopWatching()
+            if (!tunnelActive()) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
+
+    private fun startWatching() {
+        if (watchCallback != null || isDestroying.get()) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val callback: ConnectivityManager.NetworkCallback =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) LocationWatchCallback() else PlainWatchCallback()
+        runCatching { cm.registerNetworkCallback(request, callback, networkHandler) }
+            .onSuccess { watchCallback = callback }
+            .onFailure { appendLog("ERROR: Cannot watch Wi-Fi: ${it.message}") }
+    }
+
+    private fun stopWatching() {
+        if (networkThread.isInitialized()) networkHandler.removeCallbacks(autoEvalRunnable)
+        val callback = watchCallback
+        watchCallback = null
+        if (callback != null) {
+            runCatching {
+                (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(callback)
+            }
+        }
+        wifiNetwork = null
+        wifiSsid = null
+    }
+
+    private inner class PlainWatchCallback : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = onWifiChanged(network, null)
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) =
+            onWifiChanged(network, networkCapabilities)
+        override fun onLost(network: Network) = onWifiLost(network)
+    }
+
+    // Android 12+ only reports the Wi-Fi name in the capabilities when asked for it at registration.
+    @TargetApi(Build.VERSION_CODES.S)
+    private inner class LocationWatchCallback :
+        ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
+        override fun onAvailable(network: Network) = onWifiChanged(network, null)
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) =
+            onWifiChanged(network, networkCapabilities)
+        override fun onLost(network: Network) = onWifiLost(network)
+    }
+
+    private fun onWifiChanged(network: Network, caps: NetworkCapabilities?) {
+        if (wifiNetwork != network) {
+            wifiNetwork = network
+            wifiSsid = null
+        }
+        WifiNames.fromCapabilities(caps)?.let { wifiSsid = it }
+        scheduleAutoEvaluation(WATCH_DEBOUNCE_MS)
+    }
+
+    private fun onWifiLost(network: Network) {
+        if (wifiNetwork == network) {
+            wifiNetwork = null
+            wifiSsid = null
+        }
+        scheduleAutoEvaluation(WATCH_DEBOUNCE_MS)
+    }
+
+    private fun scheduleAutoEvaluation(delayMs: Long) {
+        if (isDestroying.get() || watchCallback == null) return
+        networkHandler.removeCallbacks(autoEvalRunnable)
+        networkHandler.postDelayed(autoEvalRunnable, delayMs)
+    }
+
+    /** Runs on the network thread, a moment after the last Wi-Fi event. */
+    private fun evaluateAuto() {
+        if (isDestroying.get() || watchCallback == null) return
+        val cfg = autoConnectCfg
+        if (!cfg.onUntrustedWifi) return
+        val network = wifiNetwork ?: return
+        val ssid = wifiSsid ?: WifiNames.fromWifiManager(this)
+        val trusted = cfg.isTrusted(ssid)
+
+        if (tunnelActive()) {
+            if (trusted && autoStarted) {
+                appendLog("INFO: Trusted Wi-Fi: stopping the auto-started tunnel.")
+                sessionGeneration.incrementAndGet()
+                stopCore(asyncClose = true)
+            }
+            return
+        }
+        if (trusted || network.networkHandle == suppressedHandle) return
+        if (!SecureStorage.hasSavedLinks(this) || VpnService.prepare(this) != null) return
+        beginStart(null, "INFO: Auto-connect on an untrusted Wi-Fi.")
+    }
+
+    // ---- Real latency ------------------------------------------------------------------------------
+
+    private fun runLatencyTest() {
+        if (commandServer == null) {
+            RealLatency.publish(this, RealLatency.Result(emptyMap(), "Not connected."))
+            return
+        }
+        if (!latencyBusy.compareAndSet(false, true)) return
+        latencyExecutorLazy.value.execute {
+            try {
+                val result = runCatching { RealLatency.measure() }
+                    .getOrElse { RealLatency.Result(emptyMap(), it.message ?: "The test failed.") }
+                RealLatency.publish(this, result)
+            } finally {
+                latencyBusy.set(false)
+            }
+        }
+    }
+
+    // ---- Doze --------------------------------------------------------------------------------------
+
+    // Lets the core stop its timers and drop idle connections while the device sleeps.
+    private fun registerIdleReceiver() {
+        if (idleReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val idle = (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isDeviceIdleMode == true
+                if (coreExecutor.isShutdown) return
+                coreExecutor.execute {
+                    val server = commandServer ?: return@execute
+                    runCatching { if (idle) server.pause() else server.wake() }
+                }
+            }
+        }
+        val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(receiver, filter)
+            }
+            idleReceiver = receiver
+        }
+    }
+
+    private fun unregisterIdleReceiver() {
+        val receiver = idleReceiver ?: return
+        idleReceiver = null
+        runCatching { unregisterReceiver(receiver) }
+    }
+
     private inline fun withStartupWakeLock(tag: String, block: () -> Unit) {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wl = runCatching {
@@ -273,6 +544,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     @Synchronized
     private fun closeActiveCore() {
+        runCatching { unregisterIdleReceiver() }
         runCatching { unregisterDefaultNetworkCallback() }
         val srv = commandServer
         commandServer = null
@@ -320,6 +592,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
 
             commandServer = server
+            registerIdleReceiver()
             setRunningState(true)
             val activeLabel = selectedNode ?: "Auto"
             appendLog("INFO: Tunnel active ($activeLabel | sing-box ${Libbox.version()}).")
@@ -336,21 +609,29 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    private fun stopCore(asyncClose: Boolean = true) {
+    /** [resumeWatch]: fall back to waiting for an untrusted Wi-Fi (if enabled) instead of ending the service. */
+    private fun stopCore(asyncClose: Boolean = true, resumeWatch: Boolean = true) {
+        tunnelWanted = false
+        autoStarted = false
         setRunningState(false)
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        if (asyncClose && !coreExecutor.isShutdown) {
-            coreExecutor.execute {
-                closeActiveCore()
-                if (!isDestroying.get()) {
-                    stopSelf()
-                }
-            }
+        val watching = resumeWatch && watchWanted && watchCallback != null && !isDestroying.get()
+        if (watching) {
+            // A stop or a failed start on this network must not be undone by the watcher right away.
+            suppressedHandle = wifiNetwork?.networkHandle ?: 0L
+            enterForeground(WATCH_STATUS, watching = true)
         } else {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        val finish = {
             closeActiveCore()
-            if (!isDestroying.get()) {
+            if (!watching && !isDestroying.get()) {
                 stopSelf()
             }
+        }
+        if (asyncClose && !coreExecutor.isShutdown) {
+            coreExecutor.execute { finish() }
+        } else {
+            finish()
         }
     }
 
@@ -767,7 +1048,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun appendLog(line: String) = VpnStateBridge.appendSanitizedLog(this, line)
 
-    private fun buildNotification(status: String): Notification {
+    private fun buildNotification(status: String, watching: Boolean = false): Notification {
         lastNotificationStatus = status
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("sing-box Lite")
@@ -776,7 +1057,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             .setContentIntent(contentIntent)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
-            .apply { disconnectAction?.let(::addAction) }
+            .apply { (if (watching) autoOffAction else disconnectAction)?.let(::addAction) }
             .build()
     }
 
@@ -787,15 +1068,19 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun onRevoke() {
         sessionGeneration.incrementAndGet()
-        stopCore(asyncClose = true)
+        // Another VPN took over or the user revoked access: do not fight it by reconnecting.
+        stopWatching()
+        stopCore(asyncClose = true, resumeWatch = false)
         super.onRevoke()
     }
 
     override fun onDestroy() {
         isDestroying.set(true)
         sessionGeneration.incrementAndGet()
+        stopWatching()
         stopCore(asyncClose = false)
         dnsExecutor.shutdownNow()
+        if (latencyExecutorLazy.isInitialized()) latencyExecutorLazy.value.shutdownNow()
         if (networkThread.isInitialized()) networkThread.value.quitSafely()
         coreExecutor.shutdownNow()
         super.onDestroy()

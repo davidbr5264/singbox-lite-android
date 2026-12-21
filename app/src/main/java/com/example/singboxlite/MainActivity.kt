@@ -42,6 +42,8 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
+import com.example.singboxlite.config.AutoConnect
 import com.example.singboxlite.config.BypassDomains
 import com.example.singboxlite.config.ConfigGenerator
 import com.example.singboxlite.config.InstalledAppInfo
@@ -49,8 +51,11 @@ import com.example.singboxlite.config.LanShare
 import com.example.singboxlite.config.NodeSummary
 import com.example.singboxlite.config.PerAppMode
 import com.example.singboxlite.config.PerAppPrefs
+import com.example.singboxlite.config.Profile
 import com.example.singboxlite.config.SecureStorage
+import com.example.singboxlite.config.WifiNames
 import com.example.singboxlite.vpn.BoxVpnService
+import com.example.singboxlite.vpn.RealLatency
 import com.example.singboxlite.vpn.VpnStateBridge
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -67,6 +72,9 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_VPN_PERMISSION = 1001
         private const val REQ_POST_NOTIFICATIONS = 1002
+        private const val REQ_LOCATION = 1003
+        private const val REQ_BACKGROUND_LOCATION = 1004
+        private const val REAL_TEST_TIMEOUT_MS = 90_000L
         private const val LOG_POLL_MS = 2000L
         private const val PARSE_DEBOUNCE_MS = 250L
 
@@ -106,6 +114,13 @@ class MainActivity : Activity() {
     private var parsedNodes: List<NodeSummary> = emptyList()
     private val latencyMap = mutableMapOf<String, Int>()
     private var isPingingAll: Boolean = false
+    private val realMap = mutableMapOf<String, Int>()
+    private var isRealTesting: Boolean = false
+    private var realTestStartedAt: Long = 0L
+    private var profiles: List<Profile> = emptyList()
+    private var activeProfileId: String = ""
+    private var autoConnect = AutoConnect()
+    private var autoPermissionView: TextView? = null
 
     private lateinit var linkInput: EditText
     private lateinit var bannerView: TextView
@@ -114,6 +129,9 @@ class MainActivity : Activity() {
     private lateinit var perAppBtn: Button
     private lateinit var bypassBtn: Button
     private lateinit var lanBtn: Button
+    private lateinit var autoBtn: Button
+    private lateinit var profileBtn: Button
+    private lateinit var realTestBtn: Button
     private lateinit var nodesHeaderRow: LinearLayout
     private lateinit var nodesTitleView: TextView
     private lateinit var pingAllBtn: Button
@@ -143,6 +161,27 @@ class MainActivity : Activity() {
                 ?: VpnStateBridge.isRunning(this@MainActivity)
             updateConnectionUi()
             refreshLogs()
+            if (!isRunning && (realMap.isNotEmpty() || isRealTesting)) {
+                // Real delays describe the tunnel that just went away.
+                realMap.clear()
+                isRealTesting = false
+                mainHandler.removeCallbacks(realTestTimeout)
+                renderNodeList()
+            }
+        }
+    }
+
+    private val latencyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            applyRealResult()
+        }
+    }
+
+    private val realTestTimeout = Runnable {
+        if (isRealTesting) {
+            isRealTesting = false
+            setBanner("The real test timed out.", isError = true)
+            renderNodeList()
         }
     }
 
@@ -157,7 +196,11 @@ class MainActivity : Activity() {
 
         // Links first: an unreadable (lost Keystore key) set of links also clears the selected node.
         shareInput = SecureStorage.loadLinks(this)
+        val profileState = SecureStorage.loadProfiles(this)
+        profiles = profileState.profiles
+        activeProfileId = profileState.activeId
         val settings = SecureStorage.loadSettings(this)
+        autoConnect = settings.autoConnect
         strictTlsVerify = settings.strictTlsVerify
         selectedNodeTag = settings.selectedNodeTag
         perAppMode = settings.perAppMode
@@ -170,6 +213,11 @@ class MainActivity : Activity() {
         reparseNodes(initial = true)
         updateConnectionUi()
         refreshLogs()
+
+        // After a process kill or an update the watcher service may be gone: bring it back on a fresh launch.
+        if (savedInstanceState == null && autoConnect.onUntrustedWifi) {
+            runCatching { startForegroundService(BoxVpnService.watchIntent(this)) }
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -187,6 +235,13 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             registerReceiver(vpnStateReceiver, filter)
         }
+        val latencyFilter = IntentFilter(RealLatency.ACTION_LATENCY_READY)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(latencyReceiver, latencyFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(latencyReceiver, latencyFilter)
+        }
     }
 
     override fun onResume() {
@@ -195,6 +250,11 @@ class MainActivity : Activity() {
         isRunning = VpnStateBridge.isRunning(this)
         updateConnectionUi()
         refreshLogs()
+        // The notification's "Turn off" button changes this behind the UI's back.
+        autoConnect = SecureStorage.getAutoConnect(this)
+        autoBtn.text = autoSummary()
+        autoPermissionView?.text = wifiAccessStatus()
+        if (isRealTesting) applyRealResult() // the answer may have arrived while the app was in the background
         mainHandler.removeCallbacks(logPollRunnable)
         mainHandler.postDelayed(logPollRunnable, LOG_POLL_MS)
     }
@@ -209,6 +269,7 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         runCatching { unregisterReceiver(vpnStateReceiver) }
+        runCatching { unregisterReceiver(latencyReceiver) }
         super.onStop()
     }
 
@@ -216,6 +277,7 @@ class MainActivity : Activity() {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
             latencyMap.clear()
+            realMap.clear()
             cachedInstalledApps = null
         }
     }
@@ -225,6 +287,13 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacksAndMessages(null)
         ioExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_LOCATION || requestCode == REQ_BACKGROUND_LOCATION) {
+            autoPermissionView?.text = wifiAccessStatus()
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -306,6 +375,9 @@ class MainActivity : Activity() {
                 }
             })
         }
+        profileBtn = row(profileLabel()) { showProfilesDialog() }
+            .apply { background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 10) }
+        home.addView(profileBtn, marginParams(bottom = 10))
         home.addView(linkInput)
         strictTlsSwitch = Switch(this).apply {
             text = "Strict security"
@@ -324,6 +396,7 @@ class MainActivity : Activity() {
         perAppBtn = row("Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}") { showPerAppDialog() }
         bypassBtn = row("Bypass Domains (${bypassDomains.size})") { showBypassDomainsDialog() }
         lanBtn = row(lanSummary()) { showLanShareDialog() }
+        autoBtn = row(autoSummary()) { showAutoConnectDialog() }
         val group = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBox(SURFACE, BORDER_MUTED, radiusDp = 10)
@@ -334,18 +407,12 @@ class MainActivity : Activity() {
             addView(bypassBtn)
             addView(divider())
             addView(lanBtn)
+            addView(divider())
+            addView(autoBtn)
         }
         home.addView(group, marginParams(top = 12))
-        home.addView(flatButton("Wipe saved links and logs") {
-            linksDirty = false
-            SecureStorage.wipeLinks(this)
-            shareInput = ""
-            linkInput.setText("")
-            selectedNodeTag = null
-            latencyMap.clear()
-            clearLog()
-            setBanner("Saved links and logs wiped.")
-        }.apply { setTextColor(ERROR_RED) }, marginParams(top = 8))
+        home.addView(flatButton("Wipe saved links and logs") { confirmWipe() }
+            .apply { setTextColor(ERROR_RED) }, marginParams(top = 8))
 
         // Servers
         val servers = column(BG)
@@ -357,6 +424,8 @@ class MainActivity : Activity() {
         }
         nodesTitleView = label("", 15f, TEXT_PRIMARY)
         nodesHeaderRow.addView(nodesTitleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        realTestBtn = flatButton("Real test") { runRealTest() }
+        nodesHeaderRow.addView(realTestBtn)
         pingAllBtn = flatButton("Ping All") { pingAllNodes() }
         nodesHeaderRow.addView(pingAllBtn)
         servers.addView(nodesHeaderRow)
@@ -511,6 +580,7 @@ class MainActivity : Activity() {
         parsedNodes = nodes
         val validKeys = parsedNodes.mapTo(HashSet()) { latencyKey(it) }
         latencyMap.keys.retainAll(validKeys)
+        realMap.keys.retainAll(validKeys)
 
         if (selectedNodeTag != null && parsedNodes.none { it.tag == selectedNodeTag }) {
             selectedNodeTag = null
@@ -533,6 +603,8 @@ class MainActivity : Activity() {
         nodesTitleView.text = "Nodes (${parsedNodes.size})"
         pingAllBtn.isEnabled = !isPingingAll
         pingAllBtn.text = if (isPingingAll) "Pinging..." else "Ping All"
+        realTestBtn.isEnabled = !isRealTesting
+        realTestBtn.text = if (isRealTesting) "Testing..." else "Real test"
 
         if (parsedNodes.size > 1) {
             val autoSelected = selectedNodeTag == null
@@ -579,13 +651,14 @@ class MainActivity : Activity() {
             val isSelected = parsedNodes.size == 1 || selectedNodeTag == node.tag
             val key = latencyKey(node)
             val pingMs = latencyMap[key]
+            val realMs = realMap[key]
             val pingText = when {
-                pingMs == null -> "Ping"
+                pingMs == null -> if (node.usesUdp) "UDP" else "Ping"
                 pingMs < 0 -> "Timeout"
                 else -> "${pingMs} ms"
             }
             val pingColor = when {
-                pingMs == null -> ACCENT_PURPLE
+                pingMs == null -> if (node.usesUdp) TEXT_SECONDARY else ACCENT_PURPLE
                 pingMs < 0 -> ERROR_RED
                 pingMs < 150 -> PING_GREEN
                 pingMs < 350 -> PING_AMBER
@@ -632,6 +705,20 @@ class MainActivity : Activity() {
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.END
                     })
+                    if (realMs != null) {
+                        addView(TextView(this@MainActivity).apply {
+                            text = if (realMs < 0) "Real: failed" else "Real: $realMs ms"
+                            setTextColor(
+                                when {
+                                    realMs < 0 -> ERROR_RED
+                                    realMs < 400 -> PING_GREEN
+                                    realMs < 900 -> PING_AMBER
+                                    else -> ERROR_RED
+                                }
+                            )
+                            textSize = 11.5f
+                        })
+                    }
                 }
                 addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
@@ -646,6 +733,10 @@ class MainActivity : Activity() {
                     minWidth = 0
                     setPadding(dp(6), dp(4), dp(4), dp(4))
                     setOnClickListener {
+                        if (node.usesUdp) {
+                            setBanner("${node.protocol} runs over UDP, so a TCP ping cannot measure it. Connect, then use Real test.")
+                            return@setOnClickListener
+                        }
                         ioExecutor.execute {
                             val ms = measureTcpPingMs(node.server, node.port)
                             if (!destroyed.get()) {
@@ -709,8 +800,12 @@ class MainActivity : Activity() {
     }
 
     private fun pingAllNodes() {
-        val snapshot = parsedNodes.toList()
-        if (snapshot.isEmpty() || isPingingAll) return
+        if (parsedNodes.isEmpty() || isPingingAll) return
+        val snapshot = parsedNodes.filter { !it.usesUdp }
+        if (snapshot.isEmpty()) {
+            setBanner("These nodes use UDP, which a TCP ping cannot measure. Connect, then use Real test.")
+            return
+        }
         isPingingAll = true
         renderNodeList()
 
@@ -723,7 +818,7 @@ class MainActivity : Activity() {
                 mainHandler.post {
                     latencyMap.putAll(results)
                     parsedNodes = parsedNodes.sortedBy {
-                        val ms = latencyMap[latencyKey(it)]
+                        val ms = realMap[latencyKey(it)]?.takeIf { v -> v > 0 } ?: latencyMap[latencyKey(it)]
                         when {
                             ms == null -> Int.MAX_VALUE - 1
                             ms < 0 -> Int.MAX_VALUE
@@ -766,6 +861,351 @@ class MainActivity : Activity() {
                 (if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 2 else 0) +
                     (if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) 1 else 0)
             }?.first
+    }
+
+    // ---- Real latency ------------------------------------------------------------------------------
+
+    private fun runRealTest() {
+        if (isRealTesting) return
+        if (!isRunning) {
+            setBanner("Connect first: the real test measures the delay through the tunnel.", isError = true)
+            return
+        }
+        isRealTesting = true
+        realTestStartedAt = System.currentTimeMillis()
+        setBanner(
+            if (parsedNodes.size > 1 && selectedNodeTag != null)
+                "Testing the active node. Select Auto to test every node."
+            else "Testing the delay through the tunnel..."
+        )
+        renderNodeList()
+        startService(BoxVpnService.urlTestIntent(this))
+        mainHandler.removeCallbacks(realTestTimeout)
+        mainHandler.postDelayed(realTestTimeout, REAL_TEST_TIMEOUT_MS)
+    }
+
+    private fun applyRealResult() {
+        if (!isRealTesting || destroyed.get()) return
+        val result = RealLatency.read(this) ?: return
+        if (result.timeMs < realTestStartedAt) return // an earlier run's answer
+        mainHandler.removeCallbacks(realTestTimeout)
+        isRealTesting = false
+        if (result.error != null) {
+            setBanner("Real test: ${result.error}", isError = true)
+            renderNodeList()
+            return
+        }
+
+        // With one node pinned, the core has a single outbound called "proxy".
+        val pinned = if (parsedNodes.size == 1) parsedNodes[0].tag else selectedNodeTag
+        var answered = 0
+        for (node in parsedNodes) {
+            val ms = result.delays[node.tag] ?: (if (node.tag == pinned) result.delays["proxy"] else null) ?: continue
+            realMap[latencyKey(node)] = ms
+            if (ms > 0) answered++
+        }
+        if (parsedNodes.size > 1 && answered > 0) {
+            parsedNodes = parsedNodes.sortedBy {
+                val ms = realMap[latencyKey(it)]
+                when {
+                    ms == null -> Int.MAX_VALUE - 1
+                    ms < 0 -> Int.MAX_VALUE
+                    else -> ms
+                }
+            }
+        }
+        val single = pinned != null || parsedNodes.size == 1
+        val pinnedMs = pinned?.let { tag -> parsedNodes.firstOrNull { it.tag == tag }?.let { realMap[latencyKey(it)] } }
+        setBanner(
+            when {
+                single && pinnedMs != null && pinnedMs > 0 -> "Real delay through the tunnel: $pinnedMs ms."
+                single -> "The node did not answer through the tunnel."
+                else -> "Real test: $answered of ${parsedNodes.size} nodes answered."
+            },
+            isError = answered == 0
+        )
+        renderNodeList()
+    }
+
+    // ---- Profiles ----------------------------------------------------------------------------------
+
+    private fun profileLabel(): String {
+        val name = profiles.firstOrNull { it.id == activeProfileId }?.name ?: SecureStorage.DEFAULT_PROFILE_NAME
+        return "Profile: $name  ▾"
+    }
+
+    private fun refreshProfileList() {
+        val state = SecureStorage.loadProfiles(this)
+        profiles = state.profiles
+        activeProfileId = state.activeId
+        profileBtn.text = profileLabel()
+    }
+
+    private fun showProfilesDialog() {
+        persistLinksIfDirty()
+        val items = profiles.map { (if (it.id == activeProfileId) "✓  " else "      ") + it.name }.toTypedArray()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Profiles (long-press for options)")
+            .setItems(items) { _, which -> switchProfile(profiles[which].id) }
+            .setNeutralButton("New profile") { _, _ -> promptProfileName(null) }
+            .setNegativeButton("Close", null)
+            .create()
+        dialog.show()
+        dialog.listView.setOnItemLongClickListener { _, _, position, _ ->
+            dialog.dismiss()
+            profiles.getOrNull(position)?.let { showProfileActions(it) }
+            true
+        }
+    }
+
+    private fun showProfileActions(profile: Profile) {
+        AlertDialog.Builder(this)
+            .setTitle(profile.name)
+            .setItems(arrayOf("Rename", "Delete")) { _, which ->
+                if (which == 0) promptProfileName(profile) else confirmDeleteProfile(profile)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptProfileName(existing: Profile?) {
+        val input = EditText(this).apply {
+            hint = "Profile name"
+            setHintTextColor(TEXT_SECONDARY)
+            setTextColor(TEXT_PRIMARY)
+            textSize = 14f
+            maxLines = 1
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            background = roundedBox(SURFACE, BORDER_MUTED)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            if (existing != null) {
+                setText(existing.name)
+                setSelection(existing.name.length)
+            }
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(4))
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "New profile" else "Rename profile")
+            .setView(root)
+            .setPositiveButton("Save") { _, _ ->
+                val name = input.text.toString()
+                if (existing == null) {
+                    val created = SecureStorage.addProfile(this, name)
+                    if (created == null) {
+                        setBanner("At most ${SecureStorage.MAX_PROFILES} profiles.", isError = true)
+                    } else {
+                        switchProfile(created.id)
+                    }
+                } else {
+                    SecureStorage.renameProfile(this, existing.id, name)
+                    refreshProfileList()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmDeleteProfile(profile: Profile) {
+        if (profiles.size <= 1) {
+            setBanner("The last profile cannot be deleted. Use Wipe to clear its links.", isError = true)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Delete \"${profile.name}\"?")
+            .setMessage("Its saved links are removed too.")
+            .setPositiveButton("Delete") { _, _ ->
+                persistLinksIfDirty()
+                val wasActive = profile.id == activeProfileId
+                if (SecureStorage.deleteProfile(this, profile.id) != null) {
+                    if (wasActive) {
+                        loadActiveProfileIntoUi()
+                        applyActiveProfileToTunnel()
+                    } else {
+                        refreshProfileList()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun switchProfile(id: String) {
+        if (id == activeProfileId) return
+        persistLinksIfDirty() // still saves into the profile being left
+        if (!SecureStorage.setActiveProfile(this, id)) return
+        loadActiveProfileIntoUi()
+        applyActiveProfileToTunnel()
+    }
+
+    /** Puts the links, node selection and test results of the (newly) active profile on screen. */
+    private fun loadActiveProfileIntoUi() {
+        refreshProfileList()
+        shareInput = SecureStorage.loadLinks(this)
+        selectedNodeTag = SecureStorage.getSelectedNodeTag(this)
+        latencyMap.clear()
+        realMap.clear()
+        isRealTesting = false
+        mainHandler.removeCallbacks(realTestTimeout)
+        linkInput.setText(shareInput) // the watcher marks it dirty and schedules a parse; both are redone below
+        mainHandler.removeCallbacks(parseRunnable)
+        linksDirty = false
+        reparseNodes(initial = false)
+    }
+
+    private fun applyActiveProfileToTunnel() {
+        val name = profiles.firstOrNull { it.id == activeProfileId }?.name ?: return
+        when {
+            !isRunning -> setBanner("Profile: $name")
+            shareInput.isBlank() -> setBanner("Profile \"$name\" is empty. Paste links, then reconnect.", isError = true)
+            else -> {
+                startService(BoxVpnService.reloadIntent(this, strictTlsVerify, null))
+                setBanner("Switched to profile \"$name\".")
+            }
+        }
+    }
+
+    private fun confirmWipe() {
+        AlertDialog.Builder(this)
+            .setTitle("Wipe saved links?")
+            .setMessage("This removes the links of every profile and clears the log.")
+            .setPositiveButton("Wipe") { _, _ ->
+                mainHandler.removeCallbacks(parseRunnable)
+                SecureStorage.wipeAllLinks(this)
+                RealLatency.clear(this)
+                shareInput = ""
+                linkInput.setText("")
+                linksDirty = false
+                selectedNodeTag = null
+                latencyMap.clear()
+                realMap.clear()
+                reparseNodes(initial = false)
+                clearLog()
+                setBanner("Saved links and logs wiped.")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ---- Auto-connect ------------------------------------------------------------------------------
+
+    private fun autoSummary() = "Auto-connect: ${autoConnect.summary()}"
+
+    private fun wifiAccessStatus(): String = when {
+        !WifiNames.hasLocationAccess(this) ->
+            "Wi-Fi name: no access, so every Wi-Fi counts as untrusted (the VPN connects)."
+        !WifiNames.hasBackgroundLocation(this) ->
+            "Wi-Fi name: readable only while this app is open. Allow Location \"all the time\" for background use."
+        else -> "Wi-Fi name access: OK. Location must also be switched on."
+    }
+
+    private fun requestWifiNameAccess() {
+        when {
+            !WifiNames.hasLocationAccess(this) ->
+                requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), REQ_LOCATION)
+            !WifiNames.hasBackgroundLocation(this) ->
+                requestPermissions(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION), REQ_BACKGROUND_LOCATION)
+            else -> Toast.makeText(this, "Already allowed.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showAutoConnectDialog() {
+        fun switchRow(title: String, checked: Boolean) = Switch(this).apply {
+            text = title
+            setTextColor(TEXT_PRIMARY)
+            textSize = 14f
+            isChecked = checked
+            setPadding(dp(4), dp(10), dp(4), dp(10))
+        }
+        val bootSwitch = switchRow("Connect when the phone starts", autoConnect.onBoot)
+        val wifiSwitch = switchRow("Connect on untrusted Wi-Fi", autoConnect.onUntrustedWifi)
+        val ssidInput = EditText(this).apply {
+            hint = "Home Wi-Fi\nOffice"
+            setHintTextColor(TEXT_SECONDARY)
+            setTextColor(TEXT_PRIMARY)
+            textSize = 13f
+            minLines = 3
+            maxLines = 6
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            background = roundedBox(SURFACE, BORDER_MUTED)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setText(autoConnect.trustedSsids.joinToString("\n"))
+        }
+        val addCurrent = flatButton("Add current Wi-Fi") {
+            val ssid = WifiNames.fromWifiManager(this)
+            if (ssid == null) {
+                Toast.makeText(this, "Cannot read the Wi-Fi name. Allow Location and switch it on.", Toast.LENGTH_LONG).show()
+            } else {
+                val names = AutoConnect.parseSsids(ssidInput.text.toString())
+                if (ssid !in names) ssidInput.setText((names + ssid).joinToString("\n"))
+            }
+        }
+        val status = label(wifiAccessStatus(), 12f, TEXT_SECONDARY)
+        autoPermissionView = status
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(bootSwitch)
+            addView(wifiSwitch)
+            addView(
+                label(
+                    "Trusted Wi-Fi names, one per line. The VPN is not started on these, and a VPN that " +
+                        "auto-connect started stops when you join one.",
+                    12f, TEXT_SECONDARY
+                ),
+                marginParams(top = 8)
+            )
+            addView(ssidInput, marginParams(top = 6))
+            addView(addCurrent)
+            addView(status, marginParams(top = 8))
+            addView(flatButton("Allow Wi-Fi name access") { requestWifiNameAccess() })
+            addView(
+                label(
+                    "Android may stop background apps. For reliable auto-connect, exclude this app from battery optimization.",
+                    12f, TEXT_SECONDARY
+                ),
+                marginParams(top = 8)
+            )
+            addView(flatButton("Battery settings") {
+                runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Auto-connect")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton("Save") { _, _ ->
+                saveAutoConnect(bootSwitch.isChecked, wifiSwitch.isChecked, ssidInput.text.toString())
+            }
+            .setNegativeButton("Cancel", null)
+            .setOnDismissListener { autoPermissionView = null }
+            .show()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun saveAutoConnect(onBoot: Boolean, onWifi: Boolean, ssidText: String) {
+        persistLinksIfDirty() // the service reads the links from storage
+        val updated = AutoConnect(onBoot, onWifi, AutoConnect.parseSsids(ssidText))
+        SecureStorage.setAutoConnect(this, updated)
+        autoConnect = updated
+        autoBtn.text = autoSummary()
+        if (updated.onUntrustedWifi) {
+            startForegroundService(BoxVpnService.watchIntent(this))
+        } else {
+            startService(BoxVpnService.autoSyncIntent(this))
+        }
+        when {
+            updated.isOff -> setBanner("Auto-connect is off.")
+            VpnService.prepare(this) != null ->
+                setBanner("Connect once by hand so Android grants the VPN permission. Auto-connect needs it.", isError = true)
+            shareInput.isBlank() ->
+                setBanner("Paste links first: auto-connect has nothing to connect to.", isError = true)
+            else -> setBanner("Auto-connect: ${updated.summary()}.")
+        }
     }
 
     private fun showBypassDomainsDialog() {

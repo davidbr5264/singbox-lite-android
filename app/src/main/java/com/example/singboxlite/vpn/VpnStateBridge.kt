@@ -68,10 +68,13 @@ object VpnStateBridge {
         }
     }
 
+    /** The raw flag: still "1" after a crash, unlike [isRunning], which also needs a live VPN network. */
+    fun wasRunning(context: Context): Boolean = runCatching {
+        File(context.filesDir, STATE_FILE_NAME).readText().trim() == "1"
+    }.getOrDefault(false)
+
     fun isRunning(context: Context): Boolean {
-        val stateFlag = runCatching {
-            File(context.filesDir, STATE_FILE_NAME).readText().trim() == "1"
-        }.getOrDefault(false)
+        val stateFlag = wasRunning(context)
         if (!stateFlag) return false
 
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

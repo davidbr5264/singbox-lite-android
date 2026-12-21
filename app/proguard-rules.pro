@@ -7,6 +7,7 @@
 -keep class go.** { *; }
 -keep class * implements io.nekohasekai.libbox.PlatformInterface { *; }
 -keep class * implements io.nekohasekai.libbox.CommandServerHandler { *; }
+-keep class * implements io.nekohasekai.libbox.CommandClientHandler { *; }
 -keep class * implements io.nekohasekai.libbox.LocalDNSTransport { *; }
 -keep class * implements io.nekohasekai.libbox.NetworkInterfaceIterator { *; }
 -keep class * implements io.nekohasekai.libbox.StringIterator { *; }
