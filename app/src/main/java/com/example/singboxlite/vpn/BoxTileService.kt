@@ -7,7 +7,6 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.example.singboxlite.MainActivity
-import com.example.singboxlite.config.PerAppPrefs
 import com.example.singboxlite.config.SecureStorage
 
 class BoxTileService : TileService() {
@@ -30,13 +29,14 @@ class BoxTileService : TileService() {
             return
         }
 
+        val settings = SecureStorage.loadSettings(this)
         startForegroundService(
             BoxVpnService.startIntent(
                 context = this,
-                strictTls = SecureStorage.isStrictTlsVerify(this),
-                selectedNode = SecureStorage.getSelectedNodeTag(this),
-                perAppMode = PerAppPrefs.getMode(this),
-                perAppPackages = PerAppPrefs.getSelectedPackages(this)
+                strictTls = settings.strictTlsVerify,
+                selectedNode = settings.selectedNodeTag,
+                perAppMode = settings.perAppMode,
+                perAppPackages = settings.perAppPackages
             )
         )
         updateTile(Tile.STATE_ACTIVE, "Connected")

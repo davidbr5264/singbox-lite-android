@@ -37,12 +37,18 @@ object SecureStorage {
     private const val KEY_PER_APP_MODE = "per_app_mode"
     private const val KEY_PER_APP_PACKAGES = "per_app_packages"
     private const val KEY_BYPASS_DOMAINS = "bypass_domains"
+    private const val KEY_PROFILE_SETTINGS_VERSION = "profile_settings_version"
+    private const val PROFILE_SETTINGS_VERSION = 1
 
     private const val KEY_PROFILES = "profiles"
     private const val KEY_ACTIVE_PROFILE = "active_profile"
     private const val PROFILE_ID = "id"
     private const val PROFILE_NAME = "name"
     private const val PROFILE_SELECTED = "sel"
+    private const val PROFILE_STRICT_TLS = "tls"
+    private const val PROFILE_PER_APP_MODE = "app_mode"
+    private const val PROFILE_PER_APP_PACKAGES = "app_packages"
+    private const val PROFILE_BYPASS_DOMAINS = "bypass_domains"
     const val DEFAULT_PROFILE_NAME = "Default"
     const val MAX_PROFILES = 20
     private const val MAX_PROFILE_NAME = 40
@@ -84,7 +90,11 @@ object SecureStorage {
                     } else {
                         migrateFromLegacyPrefs(context)
                     }
-                    if (ensureProfiles(context, obj)) writeStateAtomic(context, obj)
+                    val profilesChanged = ensureProfiles(context, obj)
+                    val settingsMigrated = migrateProfileSettings(obj)
+                    if (profilesChanged || settingsMigrated) {
+                        writeStateAtomic(context, obj)
+                    }
                     block(obj)
                 }
             }
@@ -233,6 +243,39 @@ object SecureStorage {
         return null
     }
 
+    private fun activeProfile(obj: JSONObject): JSONObject? =
+        profileJson(obj, activeId(obj))
+
+    private fun migrateProfileSettings(obj: JSONObject): Boolean {
+        if (obj.optInt(KEY_PROFILE_SETTINGS_VERSION, 0) >= PROFILE_SETTINGS_VERSION) return false
+        val profile = activeProfile(obj) ?: return false
+
+        if (!profile.has(PROFILE_STRICT_TLS)) {
+            profile.put(PROFILE_STRICT_TLS, obj.optBoolean(KEY_STRICT_TLS, true))
+        }
+        if (!profile.has(PROFILE_PER_APP_MODE)) {
+            profile.put(PROFILE_PER_APP_MODE, obj.optString(KEY_PER_APP_MODE, PerAppMode.ALL.name))
+        }
+        if (!profile.has(PROFILE_PER_APP_PACKAGES)) {
+            profile.put(PROFILE_PER_APP_PACKAGES, obj.optJSONArray(KEY_PER_APP_PACKAGES) ?: JSONArray())
+        }
+        if (!profile.has(PROFILE_BYPASS_DOMAINS)) {
+            profile.put(PROFILE_BYPASS_DOMAINS, obj.optJSONArray(KEY_BYPASS_DOMAINS) ?: JSONArray())
+        }
+        if (!profile.has(PROFILE_SELECTED)) {
+            obj.optString(KEY_SELECTED_NODE, "").takeIf { it.isNotBlank() }
+                ?.let { profile.put(PROFILE_SELECTED, it) }
+        }
+
+        obj.remove(KEY_STRICT_TLS)
+        obj.remove(KEY_PER_APP_MODE)
+        obj.remove(KEY_PER_APP_PACKAGES)
+        obj.remove(KEY_BYPASS_DOMAINS)
+        obj.remove(KEY_SELECTED_NODE)
+        obj.put(KEY_PROFILE_SETTINGS_VERSION, PROFILE_SETTINGS_VERSION)
+        return true
+    }
+
     private fun newProfileId(taken: Set<String>): String {
         val random = SecureRandom()
         while (true) {
@@ -344,19 +387,20 @@ object SecureStorage {
      * parses the state file once, where the individual getters would do so once each.
      */
     fun loadSettings(context: Context): Settings = withStateLock(context) { obj ->
+        val profile = activeProfile(obj) ?: JSONObject()
         Settings(
-            strictTlsVerify = obj.optBoolean(KEY_STRICT_TLS, true),
-            selectedNodeTag = readSelectedNode(obj),
-            perAppMode = PerAppMode.fromName(obj.optString(KEY_PER_APP_MODE, "").takeIf { it.isNotBlank() }),
-            perAppPackages = readPerAppPackages(obj),
-            bypassDomains = readStringList(obj, KEY_BYPASS_DOMAINS),
+            strictTlsVerify = profile.optBoolean(PROFILE_STRICT_TLS, true),
+            selectedNodeTag = readSelectedNode(profile),
+            perAppMode = PerAppMode.fromName(profile.optString(PROFILE_PER_APP_MODE, PerAppMode.ALL.name)),
+            perAppPackages = readPerAppPackages(profile),
+            bypassDomains = readStringList(profile, PROFILE_BYPASS_DOMAINS),
             lanShare = readLanShare(obj),
             autoConnect = readAutoConnect(obj)
         )
     }
 
     private fun readSelectedNode(obj: JSONObject): String? =
-        profileJson(obj, activeId(obj))?.optString(PROFILE_SELECTED, "")?.takeIf { it.isNotBlank() }
+        obj.optString(PROFILE_SELECTED, "").takeIf { it.isNotBlank() }
 
     private fun readLanShare(obj: JSONObject): LanShare = LanShare(
         enabled = obj.optBoolean(KEY_LAN_ENABLED, false),
@@ -379,7 +423,7 @@ object SecureStorage {
     }
 
     private fun readPerAppPackages(obj: JSONObject): Set<String> {
-        val arr = obj.optJSONArray(KEY_PER_APP_PACKAGES) ?: return emptySet()
+        val arr = obj.optJSONArray(PROFILE_PER_APP_PACKAGES) ?: return emptySet()
         return buildSet(arr.length()) {
             for (i in 0 until arr.length()) {
                 arr.optString(i, "").takeIf { it.isNotBlank() }?.let(::add)
@@ -474,45 +518,51 @@ object SecureStorage {
         }
     }
 
-    fun getSelectedNodeTag(context: Context): String? = withStateLock(context) { obj -> readSelectedNode(obj) }
+    fun getSelectedNodeTag(context: Context): String? = withStateLock(context) { obj ->
+        activeProfile(obj)?.let(::readSelectedNode)
+    }
 
     fun setSelectedNodeTag(context: Context, tag: String?) {
         updateState(context) { obj ->
-            val profile = profileJson(obj, activeId(obj))
+            val profile = activeProfile(obj)
             if (tag.isNullOrBlank()) profile?.remove(PROFILE_SELECTED) else profile?.put(PROFILE_SELECTED, tag)
         }
     }
 
     fun isStrictTlsVerify(context: Context): Boolean = withStateLock(context) { obj ->
-        obj.optBoolean(KEY_STRICT_TLS, true)
+        activeProfile(obj)?.optBoolean(PROFILE_STRICT_TLS, true) ?: true
     }
 
     fun setStrictTlsVerify(context: Context, enabled: Boolean) {
         updateState(context) { obj ->
-            obj.put(KEY_STRICT_TLS, enabled)
+            activeProfile(obj)?.put(PROFILE_STRICT_TLS, enabled)
         }
     }
 
-    fun getBypassDomains(context: Context): List<String> = withStateLock(context) { obj -> readStringList(obj, KEY_BYPASS_DOMAINS) }
+    fun getBypassDomains(context: Context): List<String> = withStateLock(context) { obj ->
+        activeProfile(obj)?.let { readStringList(it, PROFILE_BYPASS_DOMAINS) }.orEmpty()
+    }
 
     fun setBypassDomains(context: Context, domains: List<String>) {
         updateState(context) { obj ->
-            obj.put(KEY_BYPASS_DOMAINS, JSONArray().apply { domains.forEach { put(it) } })
+            activeProfile(obj)?.put(PROFILE_BYPASS_DOMAINS, JSONArray().apply { domains.forEach { put(it) } })
         }
     }
 
     internal fun getPerAppModeName(context: Context): String? = withStateLock(context) { obj ->
-        obj.optString(KEY_PER_APP_MODE, "").takeIf { it.isNotBlank() }
+        activeProfile(obj)?.optString(PROFILE_PER_APP_MODE, "")?.takeIf { it.isNotBlank() }
     }
 
     internal fun getPerAppPackageSet(context: Context): Set<String> = withStateLock(context) { obj ->
-        readPerAppPackages(obj)
+        activeProfile(obj)?.let(::readPerAppPackages).orEmpty()
     }
 
     internal fun savePerAppSettings(context: Context, modeName: String, packages: Set<String>) {
         updateState(context) { obj ->
-            obj.put(KEY_PER_APP_MODE, modeName)
-            obj.put(KEY_PER_APP_PACKAGES, JSONArray().apply { packages.forEach { put(it) } })
+            activeProfile(obj)?.apply {
+                put(PROFILE_PER_APP_MODE, modeName)
+                put(PROFILE_PER_APP_PACKAGES, JSONArray().apply { packages.forEach { put(it) } })
+            }
         }
     }
 }
