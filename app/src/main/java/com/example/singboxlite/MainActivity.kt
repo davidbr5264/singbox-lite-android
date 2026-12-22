@@ -626,11 +626,11 @@ class MainActivity : Activity() {
     private fun showOverflowMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
         popup.menu.apply {
-            add(0, 1, 0, "Apps: ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}")
-            add(0, 2, 1, "Bypass domains (${bypassDomains.size})")
+            add(0, 1, 0, "Apps (profile): ${PerAppPrefs.summaryText(perAppMode, selectedPackages.size)}")
+            add(0, 2, 1, "Bypass domains (profile: ${bypassDomains.size})")
             add(0, 3, 2, lanSummary())
             add(0, 4, 3, autoSummary())
-            add(0, 5, 4, "Strict security").apply {
+            add(0, 5, 4, "Strict security (profile)").apply {
                 isCheckable = true
                 isChecked = strictTlsVerify
             }
@@ -1074,7 +1074,7 @@ class MainActivity : Activity() {
         persistLinksIfDirty()
         val items = profiles.map { (if (it.id == activeProfileId) "✓  " else "      ") + it.name }.toTypedArray()
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Profiles (long-press for options)")
+            .setTitle("Profiles (VPN settings saved per profile)")
             .setItems(items) { _, which -> switchProfile(profiles[which].id) }
             .setNeutralButton("New profile") { _, _ -> promptProfileName(null) }
             .setNegativeButton("Close", null)
@@ -1145,7 +1145,7 @@ class MainActivity : Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Delete \"${profile.name}\"?")
-            .setMessage("Its saved links are removed too.")
+            .setMessage("Its saved links and VPN settings are removed too.")
             .setPositiveButton("Delete") { _, _ ->
                 persistLinksIfDirty()
                 val wasActive = profile.id == activeProfileId
@@ -1170,11 +1170,16 @@ class MainActivity : Activity() {
         applyActiveProfileToTunnel()
     }
 
-    /** Puts the links, node selection and test results of the (newly) active profile on screen. */
+    /** Loads the active profile's links and VPN settings, then refreshes its node list. */
     private fun loadActiveProfileIntoUi() {
         refreshProfileList()
+        val settings = SecureStorage.loadSettings(this)
         shareInput = SecureStorage.loadLinks(this)
-        selectedNodeTag = SecureStorage.getSelectedNodeTag(this)
+        strictTlsVerify = settings.strictTlsVerify
+        selectedNodeTag = settings.selectedNodeTag
+        perAppMode = settings.perAppMode
+        selectedPackages = settings.perAppPackages
+        bypassDomains = settings.bypassDomains
         latencyMap.clear()
         realMap.clear()
         isRealTesting = false
@@ -1189,7 +1194,10 @@ class MainActivity : Activity() {
         val name = profiles.firstOrNull { it.id == activeProfileId }?.name ?: return
         when {
             !isRunning -> setBanner("Profile: $name")
-            shareInput.isBlank() -> setBanner("Profile \"$name\" is empty. Paste links, then reconnect.", isError = true)
+            shareInput.isBlank() -> {
+                startService(BoxVpnService.stopIntent(this))
+                setBanner("Profile \"$name\" is empty. Disconnected; add links to connect.", isError = true)
+            }
             else -> {
                 startService(BoxVpnService.reloadIntent(this, strictTlsVerify, null))
                 setBanner("Switched to profile \"$name\".")
@@ -1221,7 +1229,7 @@ class MainActivity : Activity() {
 
     // ---- Auto-connect ------------------------------------------------------------------------------
 
-    private fun autoSummary() = "Auto-connect: ${autoConnect.summary()}"
+    private fun autoSummary() = "Auto-connect (device): ${autoConnect.summary()}"
 
     private fun wifiAccessStatus(): String = when {
         !WifiNames.hasLocationAccess(this) ->
@@ -1365,7 +1373,7 @@ class MainActivity : Activity() {
         }
 
         AlertDialog.Builder(this)
-            .setTitle("Proxy Bypass Domains")
+            .setTitle("Proxy Bypass Domains (profile)")
             .setView(root)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Save") { _, _ -> saveBypassDomains(input.text.toString()) }
@@ -1389,7 +1397,7 @@ class MainActivity : Activity() {
     }
 
     private fun lanSummary(): String =
-        "LAN Sharing: " + if (lanShare.enabled) "On (port ${lanShare.port})" else "Off"
+        "LAN Sharing (device): " + if (lanShare.enabled) "On (port ${lanShare.port})" else "Off"
 
     private fun showLanShareDialog() {
         fun field(value: String, hintText: String, type: Int) = EditText(this).apply {
@@ -1679,7 +1687,7 @@ class MainActivity : Activity() {
         renderApps()
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Per-App Proxy Routing")
+            .setTitle("Per-App Proxy Routing (profile)")
             .setView(root)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Save") { _, _ ->

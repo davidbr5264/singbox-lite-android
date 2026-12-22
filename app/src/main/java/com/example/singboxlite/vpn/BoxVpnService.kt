@@ -240,6 +240,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         storedPerAppPackages = settings.perAppPackages
         autoConnectCfg = settings.autoConnect
         watchWanted = settings.autoConnect.onUntrustedWifi
+        pendingPerAppMode = intent?.getStringExtra(EXTRA_PER_APP_MODE)?.let(PerAppMode::fromName)
+        pendingPerAppPackages = intent?.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
         val strictTls = intent?.getBooleanExtra(EXTRA_STRICT_TLS, settings.strictTlsVerify) ?: settings.strictTlsVerify
         val selectedNode = intent?.getStringExtra(EXTRA_SELECTED_NODE) ?: settings.selectedNodeTag
         val result = ConfigGenerator.buildConfigFromInput(
@@ -333,8 +335,6 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         tunnelWanted = true
         autoStarted = autoReason != null
         val gen = sessionGeneration.incrementAndGet()
-        pendingPerAppMode = intent?.getStringExtra(EXTRA_PER_APP_MODE)?.let(PerAppMode::fromName)
-        pendingPerAppPackages = intent?.getStringArrayListExtra(EXTRA_PER_APP_PACKAGES)?.toSet()
         VpnStateBridge.clearLogs(this)
         autoReason?.let { appendLog(it) }
 
