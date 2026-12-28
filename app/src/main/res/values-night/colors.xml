@@ -1,0 +1,14 @@
+<resources>
+    <color name="bg">#0F1720</color>
+    <color name="surface">#19242F</color>
+    <color name="line">#324252</color>
+    <color name="ink">#E7EEF4</color>
+    <color name="muted">#9DADBD</color>
+    <color name="primary">#8DB0FF</color>
+    <color name="on_primary">#0A1A3A</color>
+    <color name="tint">#22324D</color>
+    <color name="live">#4FD1A5</color>
+    <color name="warn">#E8B75A</color>
+    <color name="error">#FF9B8F</color>
+    <bool name="light_bars">false</bool>
+</resources>

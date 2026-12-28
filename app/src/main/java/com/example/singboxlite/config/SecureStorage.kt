@@ -7,6 +7,7 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.security.InvalidKeyException
 import java.security.KeyStore
@@ -110,10 +111,18 @@ object SecureStorage {
     private fun writeStateAtomic(context: Context, obj: JSONObject) {
         val target = stateFile(context)
         val tmp = File(context.filesDir, "$STATE_FILE_NAME.${android.os.Process.myPid()}.tmp")
-        tmp.writeText(obj.toString(), Charsets.UTF_8)
+        writeSynced(tmp, obj.toString().toByteArray(Charsets.UTF_8))
         if (!tmp.renameTo(target)) {
             target.writeText(obj.toString(), Charsets.UTF_8)
             tmp.delete()
+        }
+    }
+
+    /** On disk before the rename, so that a power cut cannot leave an empty file in place of the old one. */
+    private fun writeSynced(file: File, bytes: ByteArray) {
+        FileOutputStream(file).use {
+            it.write(bytes)
+            it.fd.sync()
         }
     }
 
@@ -121,7 +130,7 @@ object SecureStorage {
         val dir = File(context.filesDir, PROFILE_DIR).apply { mkdirs() }
         val target = File(dir, "$id.bin")
         val tmp = File(dir, "$id.bin.${android.os.Process.myPid()}.tmp")
-        tmp.writeBytes(bytes)
+        writeSynced(tmp, bytes)
         if (!tmp.renameTo(target)) {
             target.writeBytes(bytes)
             tmp.delete()
@@ -456,36 +465,43 @@ object SecureStorage {
 
     // ---- Links of the active profile --------------------------------------------------------------
 
-    fun saveLinks(context: Context, rawLinks: String) {
+    /** Returns false, leaving what was stored untouched, when the links could not be saved. */
+    fun saveLinks(context: Context, rawLinks: String): Boolean = runCatching {
         val trimmed = rawLinks.trim()
         if (trimmed.isEmpty()) {
             wipeLinks(context)
-            return
+            return@runCatching
         }
 
         val plain = trimmed.toByteArray(Charsets.UTF_8)
-        val combined = runCatching { encryptBytes(plain) }
-            .getOrElse {
-                getOrCreateKey(forceRegenerate = true)
-                encryptBytes(plain)
+        var keyReplaced = false
+        val combined = try {
+            encryptBytes(plain)
+        } catch (e: Exception) {
+            // A passing Keystore error must not destroy the key that every profile depends on.
+            if (!isKeyLoss(e)) throw e
+            getOrCreateKey(forceRegenerate = true)
+            keyReplaced = true
+            encryptBytes(plain)
+        }
+
+        withStateLock(context) { obj ->
+            if (keyReplaced) {
+                wipeAllLinksLocked(context, obj) // unreadable with the new key
+                writeStateAtomic(context, obj)
             }
+            writeBlob(context, activeId(obj), combined)
+        }
+    }.isSuccess
 
-        withStateLock(context) { obj -> writeBlob(context, activeId(obj), combined) }
-    }
-
+    /**
+     * "" when there are none or they cannot be decrypted. Reading never deletes anything: one damaged
+     * file looks the same as a lost key, and must not take the other profiles with it.
+     */
     fun loadLinks(context: Context): String = withStateLock(context) { obj ->
         val file = blobFile(context, activeId(obj))
         if (!file.isFile || file.length() == 0L) return@withStateLock ""
-
-        runCatching { decryptBytes(file.readBytes()) }.getOrElse { error ->
-            if (isKeyLoss(error)) {
-                // The Keystore key is gone, so the links of every profile are unreadable.
-                getOrCreateKey(forceRegenerate = true)
-                wipeAllLinksLocked(context, obj)
-                writeStateAtomic(context, obj)
-            }
-            ""
-        }
+        runCatching { decryptBytes(file.readBytes()) }.getOrDefault("")
     }
 
     fun hasSavedLinks(context: Context): Boolean = withStateLock(context) { obj ->

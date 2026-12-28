@@ -126,6 +126,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     )
     private val isDestroying = AtomicBoolean(false)
     private val sessionGeneration = AtomicLong(0L)
+    private val reloadRequest = AtomicLong(0L)
+    // Profile of the config being run; only touched on the core thread.
+    private var builtProfileId = ""
+    private var runningProfileId = ""
 
     @Volatile
     private var commandServer: CommandServer? = null
@@ -137,6 +141,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private val networkThread = lazy { HandlerThread("sb-network").apply { start() } }
     private var lastReportedInterface: String = ""
+    @Volatile
+    private var lastInterfaceState = ""
     private var lastNotificationStatus: String = ""
     private var pendingPerAppMode: PerAppMode? = null
     private var pendingPerAppPackages: Set<String>? = null
@@ -175,6 +181,9 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         Executors.newSingleThreadExecutor { r -> Thread(r, "sb-latency").apply { isDaemon = true } }
     }
     private var idleReceiver: BroadcastReceiver? = null
+    private val notificationLock = Any()
+    private var speedLine = ""
+    private val trafficMonitor = TrafficMonitor(::showTraffic)
     private val ifIndexCache = ConcurrentHashMap<String, Int>()
 
     override fun onCreate() {
@@ -232,6 +241,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun buildConfigForIntent(intent: Intent?): Pair<String, String?> {
+        builtProfileId = SecureStorage.loadProfiles(this).activeId
         val rawLinks = SecureStorage.loadLinks(this)
         val settings = SecureStorage.loadSettings(this)
         val lanShare = settings.lanShare
@@ -296,25 +306,38 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             ACTION_RELOAD -> {
                 val server = commandServer ?: return START_STICKY
                 val gen = sessionGeneration.get()
+                val request = reloadRequest.incrementAndGet()
                 if (!coreExecutor.isShutdown) {
                     coreExecutor.execute {
                         if (sessionGeneration.get() != gen || isDestroying.get()) return@execute
+                        // Tapping through servers queues several reloads; only the newest one matters.
+                        if (reloadRequest.get() != request) return@execute
                         withStartupWakeLock("singbox:reload") {
                             val (updatedJson, selectedNode) = runCatching { buildConfigForIntent(intent) }
                                 .getOrElse {
-                                    // The running service is untouched, so keep it.
-                                    appendLog("ERROR: Node switch failed: ${it.message}")
+                                    appendLog("ERROR: Reload failed: ${it.message}")
+                                    // The same profile's tunnel is kept. Another profile's must not keep
+                                    // running under the new profile's name.
+                                    if (SecureStorage.loadProfiles(this).activeId != runningProfileId &&
+                                        sessionGeneration.get() == gen
+                                    ) {
+                                        stopCore(asyncClose = false)
+                                    }
                                     return@withStartupWakeLock
                                 }
                             if (sessionGeneration.get() != gen) return@withStartupWakeLock
+                            trafficMonitor.stop()
+                            trafficMonitor.carryOver()
                             runCatching {
                                 server.startOrReloadService(updatedJson, OverrideOptions())
-                                val activeLabel = selectedNode ?: "Auto (Fastest)"
-                                appendLog("INFO: Switched active outbound -> $activeLabel")
+                                runningProfileId = builtProfileId
+                                val activeLabel = selectedNode?.let(ConfigGenerator::displayName) ?: "Auto"
+                                appendLog("INFO: Tunnel reloaded ($activeLabel)")
                                 updateNotification("Connected ($activeLabel)")
+                                if (screenOn()) trafficMonitor.start()
                             }.onFailure {
                                 // libbox has already closed the old instance: don't keep a dead tunnel "Connected".
-                                appendLog("FATAL: Node switch failed: ${it.message}")
+                                appendLog("FATAL: Reload failed: ${it.message}")
                                 if (sessionGeneration.get() == gen) stopCore(asyncClose = false)
                             }
                         }
@@ -336,6 +359,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         autoStarted = autoReason != null
         val gen = sessionGeneration.incrementAndGet()
         VpnStateBridge.clearLogs(this)
+        trafficMonitor.reset()
         autoReason?.let { appendLog(it) }
 
         if (!coreExecutor.isShutdown) {
@@ -488,6 +512,25 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    // ---- Traffic -----------------------------------------------------------------------------------
+
+    private fun screenOn(): Boolean =
+        (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive != false
+
+    /** Called on a core thread every few seconds while the screen is on. */
+    private fun showTraffic(traffic: Traffic) {
+        traffic.broadcast(this)
+        synchronized(notificationLock) {
+            // A late sample must not bring back a notification that stopCore() has removed.
+            if (!tunnelWanted) return
+            val line = traffic.speedText(this)
+            if (line == speedLine) return
+            speedLine = line
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification(lastNotificationStatus))
+        }
+    }
+
     // ---- Doze --------------------------------------------------------------------------------------
 
     // Lets the core stop its timers and drop idle connections while the device sleeps.
@@ -495,6 +538,14 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (idleReceiver != null) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action
+                if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_SCREEN_OFF) {
+                    if (coreExecutor.isShutdown) return
+                    coreExecutor.execute {
+                        if (commandServer != null && screenOn()) trafficMonitor.start() else trafficMonitor.stop()
+                    }
+                    return
+                }
                 val idle = (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isDeviceIdleMode == true
                 if (coreExecutor.isShutdown) return
                 coreExecutor.execute {
@@ -503,7 +554,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 }
             }
         }
-        val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED).apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -546,6 +600,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun closeActiveCore() {
         runCatching { unregisterIdleReceiver() }
         runCatching { unregisterDefaultNetworkCallback() }
+        trafficMonitor.stop()
         val srv = commandServer
         commandServer = null
         runCatching { srv?.closeService() }
@@ -592,9 +647,11 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
 
             commandServer = server
+            runningProfileId = builtProfileId
             registerIdleReceiver()
             setRunningState(true)
-            val activeLabel = selectedNode ?: "Auto"
+            if (screenOn()) trafficMonitor.start()
+            val activeLabel = selectedNode?.let(ConfigGenerator::displayName) ?: "Auto"
             appendLog("INFO: Tunnel active ($activeLabel | sing-box ${Libbox.version()}).")
             updateNotification("Connected ($activeLabel)")
         } catch (e: Exception) {
@@ -611,7 +668,10 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     /** [resumeWatch]: fall back to waiting for an untrusted Wi-Fi (if enabled) instead of ending the service. */
     private fun stopCore(asyncClose: Boolean = true, resumeWatch: Boolean = true) {
-        tunnelWanted = false
+        synchronized(notificationLock) {
+            tunnelWanted = false
+            speedLine = ""
+        }
         autoStarted = false
         setRunningState(false)
         val watching = resumeWatch && watchWanted && watchCallback != null && !isDestroying.get()
@@ -624,7 +684,8 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
         val finish = {
             closeActiveCore()
-            if (!watching && !isDestroying.get()) {
+            // A Connect that arrived while this stop was queued must not be killed by it.
+            if (!watching && !tunnelWanted && !isDestroying.get()) {
                 stopSelf()
             }
         }
@@ -761,6 +822,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        lastInterfaceState = "" // a new listener has seen nothing yet
         pushCurrentUnderlyingNetwork(cm, listener)
 
         val callback = object : ConnectivityManager.NetworkCallback() {
@@ -806,6 +868,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         defaultNetworkCallback = null
         activeUnderlyingNetwork = null
         lastReportedInterface = ""
+        lastInterfaceState = ""
         ifIndexCache.clear()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && tunFd != null) {
             runCatching { setUnderlyingNetworks(null) }
@@ -841,6 +904,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         } else {
             activeUnderlyingNetwork = null
             lastReportedInterface = ""
+            lastInterfaceState = ""
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && tunFd != null) {
                 runCatching { setUnderlyingNetworks(null) }
             }
@@ -861,6 +925,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         val networkChanged = activeUnderlyingNetwork != network
         activeUnderlyingNetwork = network
+        if (networkChanged) ifIndexCache.clear() // a re-created interface can reuse its name
         if (networkChanged && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && tunFd != null) {
             runCatching { setUnderlyingNetworks(arrayOf(network)) }
         }
@@ -875,8 +940,13 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val isConstrained = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
             !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)
 
+        // Signal-strength changes also land here, and each update makes the core rescan every interface.
+        val state = "$network|$ifName|$ifIndex|$isExpensive|$isConstrained|${lp.linkAddresses}|${lp.dnsServers}"
+        if (state == lastInterfaceState) return
+
         runCatching {
             listener.updateDefaultInterface(ifName, ifIndex, isExpensive, isConstrained)
+            lastInterfaceState = state
             if (lastReportedInterface != ifName) {
                 lastReportedInterface = ifName
                 appendLog("INFO: Underlying network interface = $ifName (index=$ifIndex)")
@@ -1053,6 +1123,7 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("sing-box Lite")
             .setContentText(status)
+            .setSubText(speedLine.takeIf { !watching && it.isNotEmpty() })
             .setSmallIcon(R.drawable.ic_vpn_tile)
             .setContentIntent(contentIntent)
             .setOnlyAlertOnce(true)

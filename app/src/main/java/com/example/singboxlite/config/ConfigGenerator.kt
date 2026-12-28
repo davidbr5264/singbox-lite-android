@@ -56,8 +56,17 @@ object ConfigGenerator {
         "aes-128-cfb", "aes-192-cfb", "aes-256-cfb", "chacha20-ietf", "xchacha20"
     )
 
-    fun extractNodeSummaries(rawInput: String, strictTlsVerify: Boolean = true): List<NodeSummary> =
-        parseAllNodes(rawInput, strictTlsVerify).map { it.summary }
+    /** The usable nodes, and how many links were dropped as invalid, unsupported or duplicate. */
+    fun summarize(rawInput: String, strictTlsVerify: Boolean = true): Pair<List<NodeSummary>, Int> {
+        val lines = decodeInputLines(rawInput)
+        val nodes = parseLines(lines, strictTlsVerify).map { it.summary }
+        return nodes to lines.size - nodes.size
+    }
+
+    private val tagSuffixRegex = Regex(""" \[[0-9a-f]{6}]$""")
+
+    /** A node's tag without the link id that keeps it unique. */
+    fun displayName(tag: String): String = tag.replace(tagSuffixRegex, "")
 
     fun buildConfigFromInput(
         rawInput: String,
@@ -446,9 +455,6 @@ object ConfigGenerator {
             .map { it.trim() }
             .filter { it.contains("://") }
     }
-
-    private fun parseAllNodes(rawInput: String, strictTlsVerify: Boolean): List<ParsedNode> =
-        parseLines(decodeInputLines(rawInput), strictTlsVerify)
 
     private fun parseLines(lines: List<String>, strictTlsVerify: Boolean): List<ParsedNode> =
         try {
