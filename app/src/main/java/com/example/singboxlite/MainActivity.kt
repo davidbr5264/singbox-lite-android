@@ -118,14 +118,17 @@ class MainActivity : Activity() {
     private var isRealTesting = false
     private var realTestStartedAt = 0L
     private var currentTab = TAB_CONNECT
-    private var lastLogStamp = -1L
+    @Volatile private var lastLogStamp = -1L
     private var autoPermissionView: TextView? = null
 
     private lateinit var profileButton: Button
     private lateinit var statusTitle: TextView
     private lateinit var statusDetail: TextView
     private lateinit var trafficView: TextView
-    private lateinit var route: RouteView
+    private lateinit var dial: DialView
+    private lateinit var serverValue: TextView
+    private lateinit var appsValue: TextView
+    private lateinit var bypassValue: TextView
     private lateinit var serversSummary: TextView
     private lateinit var pingAllBtn: Button
     private lateinit var realTestBtn: Button
@@ -137,7 +140,6 @@ class MainActivity : Activity() {
     private lateinit var logsView: TextView
     private lateinit var settingsColumn: LinearLayout
     private lateinit var messageView: TextView
-    private lateinit var connectBtn: Button
     private val pages = mutableListOf<View>()
     private val navItems = mutableListOf<TextView>()
 
@@ -368,27 +370,15 @@ class MainActivity : Activity() {
         }
         root.addView(messageView)
 
-        connectBtn = button("Connect", ButtonKind.FILLED) { onConnectButton() }
-        root.addView(connectBtn, params(height = dp(56), top = 8).apply {
-            setMargins(dp(16), topMargin, dp(16), dp(12))
-        })
         root.addView(buildNavigation())
         return root
     }
 
     private fun buildNavigation(): View = row().apply {
-        setBackgroundColor(getColor(R.color.surface))
-        listOf(
-            "Connect" to R.drawable.ic_nav_connect,
-            "Servers" to R.drawable.ic_nav_servers,
-            "Log" to R.drawable.ic_nav_log,
-            "Settings" to R.drawable.ic_nav_settings
-        ).forEachIndexed { index, (name, icon) ->
-            val item = text(name, 12f, R.color.muted, medium = true).apply {
+        listOf("Home", "Servers", "Log", "Settings").forEachIndexed { index, name ->
+            val item = text(name, 14f, R.color.muted).apply {
                 gravity = Gravity.CENTER
-                setPadding(0, dp(10), 0, dp(8))
-                setCompoundDrawablesRelativeWithIntrinsicBounds(0, icon, 0, 0)
-                compoundDrawablePadding = dp(2)
+                minHeight = dp(56)
                 background = touchable(null)
                 isFocusable = true
                 setOnClickListener { showTab(index) }
@@ -402,12 +392,11 @@ class MainActivity : Activity() {
         currentTab = index
         pages.forEachIndexed { i, page -> page.visibility = if (i == index) View.VISIBLE else View.GONE }
         navItems.forEachIndexed { i, item ->
-            val color = getColor(if (i == index) R.color.primary else R.color.muted)
-            item.setTextColor(color)
-            item.compoundDrawableTintList = ColorStateList.valueOf(color)
+            item.setTextColor(getColor(if (i == index) R.color.ink else R.color.muted))
+            item.typeface = Typeface.create(if (i == index) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
             item.isSelected = i == index
         }
-        connectBtn.visibility = if (index == TAB_CONNECT || index == TAB_SERVERS) View.VISIBLE else View.GONE
+        renderSettings()
         mainHandler.removeCallbacks(logPollRunnable)
         if (index == TAB_LOG) {
             refreshLogs()
@@ -416,44 +405,57 @@ class MainActivity : Activity() {
     }
 
     private fun buildConnectPage(): View {
-        statusTitle = text(size = 32f, medium = true).apply {
+        statusTitle = text(size = 28f, medium = true).apply {
+            gravity = Gravity.CENTER
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        statusDetail = text(size = 15f, color = R.color.muted).apply { fontFeatureSettings = "tnum" }
-        route = RouteView(this)
-        route.server.row.apply {
-            background = touchable(rounded(R.color.surface))
-            isFocusable = true
-            setOnClickListener { if (parsedNodes.isEmpty()) editLinks() else showTab(TAB_SERVERS) }
+        statusDetail = text(size = 14f, color = R.color.muted).apply {
+            gravity = Gravity.CENTER
+            fontFeatureSettings = "tnum"
         }
-        route.phone.row.apply {
-            background = touchable(null)
-            isFocusable = true
-            setOnClickListener { showAppsDialog() }
+        trafficView = text(size = 13f, color = R.color.muted).apply {
+            gravity = Gravity.CENTER
+            fontFeatureSettings = "tnum"
+            visibility = View.INVISIBLE // keeps its space, so nothing jumps on connect
+            minLines = 2
         }
-        route.internet.row.apply {
-            background = touchable(null)
-            isFocusable = true
-            setOnClickListener { editBypassDomains() }
-        }
+        dial = DialView(this).apply { setOnClickListener { onConnectButton() } }
         val content = column().apply {
-            setPadding(dp(20), dp(16), dp(20), dp(16))
-            addView(statusTitle)
-            addView(statusDetail, params(top = 2))
-            trafficView = text(size = 15f).apply {
-                fontFeatureSettings = "tnum"
-                visibility = View.GONE
-            }
-            addView(trafficView, params(top = 8))
-            addView(route, params(top = 24))
+            setPadding(dp(24), dp(16), dp(24), dp(8))
+            addView(View(this@MainActivity), params(height = 0, weight = 1f))
+            addView(dial, LinearLayout.LayoutParams(dp(176), dp(176)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+            addView(statusTitle, params(top = 24))
+            addView(statusDetail, params(top = 4))
+            addView(trafficView, params(top = 12))
+            addView(View(this@MainActivity), params(height = 0, weight = 1f))
+            serverValue = homeRow(this, "Server") { if (parsedNodes.isEmpty()) editLinks() else showTab(TAB_SERVERS) }
+            appsValue = homeRow(this, "Apps") { showAppsDialog() }
+            bypassValue = homeRow(this, "Bypass") { editBypassDomains() }
         }
-        return ScrollView(this).apply { addView(content) }
+        return ScrollView(this).apply {
+            isFillViewport = true
+            addView(content)
+        }
+    }
+
+    private fun homeRow(parent: LinearLayout, label: String, onClick: () -> Unit): TextView {
+        val value = text(size = 15f).apply { gravity = Gravity.END }
+        parent.addView(View(this).apply { setBackgroundColor(getColor(R.color.line)) }, params(height = 1))
+        parent.addView(row().apply {
+            minimumHeight = dp(60)
+            background = touchable(null)
+            isFocusable = true
+            setOnClickListener { onClick() }
+            addView(text(label, 14f, R.color.muted), params(width = dp(72)))
+            addView(value, params(width = 0, weight = 1f))
+        }, params())
+        return value
     }
 
     private fun buildServersPage(): View {
         serversSummary = text(size = 13f, color = R.color.muted)
-        pingAllBtn = button("Ping all", ButtonKind.TONAL) { pingAllNodes() }
-        realTestBtn = button("Real test", ButtonKind.TONAL) { runRealTest() }
+        pingAllBtn = button("Ping all", ButtonKind.TEXT) { pingAllNodes() }
+        realTestBtn = button("Real test", ButtonKind.TEXT) { runRealTest() }
         searchInput = field("", "Search servers").apply {
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -471,7 +473,7 @@ class MainActivity : Activity() {
             adapter = serverAdapter
             divider = null
             itemsCanFocus = true
-            dividerHeight = dp(8)
+            dividerHeight = 0
             clipToPadding = false
             setPadding(0, dp(8), 0, dp(8))
         }
@@ -479,8 +481,8 @@ class MainActivity : Activity() {
             setPadding(0, dp(24), 0, 0)
         }
         // Four actions share one row, so they give up their side padding.
-        val paste = button("Paste", ButtonKind.TONAL) { pasteLinks(); Unit }
-        val edit = button("Edit links", ButtonKind.TONAL) { editLinks() }
+        val paste = button("Paste", ButtonKind.TEXT) { pasteLinks() }
+        val edit = button("Edit links", ButtonKind.TEXT) { editLinks() }
         listOf(paste, edit, pingAllBtn, realTestBtn).forEach {
             it.textSize = 13f
             it.maxLines = 1
@@ -527,6 +529,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderSettings() {
+        if (currentTab != TAB_SETTINGS) return // rebuilt when the tab is opened
         settingsColumn.removeAllViews()
         section("Profile: ${activeProfileName()}")
         setting("Apps that use the VPN", PerAppPrefs.summaryText(perAppMode, selectedPackages.size)) { showAppsDialog() }
@@ -564,7 +567,7 @@ class MainActivity : Activity() {
         val item = row().apply {
             minimumHeight = dp(68)
             setPadding(dp(16), dp(10), dp(16), dp(10))
-            background = touchable(rounded(R.color.surface))
+            background = touchable(null)
             isFocusable = true
             setOnClickListener { onClick() }
             addView(column().apply {
@@ -580,7 +583,7 @@ class MainActivity : Activity() {
                 })
             }
         }
-        settingsColumn.addView(item, params(top = 8))
+        settingsColumn.addView(item, params())
     }
 
     // ---- Rendering ---------------------------------------------------------------------------------
@@ -604,14 +607,14 @@ class MainActivity : Activity() {
             else -> "Not connected"
         }
         statusTitle.setTextColor(getColor(if (isRunning) R.color.live else R.color.ink))
-        route.setState(
+        dial.setState(
             when {
                 isRunning -> LinkState.LIVE
                 isConnecting -> LinkState.CONNECTING
                 else -> LinkState.OFF
             }
         )
-        if (!isRunning) trafficView.visibility = View.GONE
+        if (!isRunning) trafficView.visibility = View.INVISIBLE
         updateStatusDetail()
         updateRoute()
         updateConnectButton()
@@ -627,46 +630,42 @@ class MainActivity : Activity() {
             }
             isRunning -> "Traffic goes through your server"
             isConnecting -> "Setting up the tunnel"
-            else -> "Your traffic is going out directly"
+            parsedNodes.isEmpty() && !isParsing -> "Tap the button to paste a share link"
+            else -> "Tap the button to connect"
         }
     }
 
     private fun updateRoute() {
-        route.phone.title.text = "This phone"
         val apps = when (perAppMode) {
-            PerAppMode.ALL -> "All apps use the VPN"
-            PerAppMode.INCLUDE -> "${selectedPackages.size} chosen apps use the VPN"
-            PerAppMode.EXCLUDE -> "${selectedPackages.size} apps connect directly"
+            PerAppMode.ALL -> "All apps"
+            PerAppMode.INCLUDE -> "${selectedPackages.size} chosen apps"
+            PerAppMode.EXCLUDE -> "All except ${selectedPackages.size}"
         }
         val lan = if (isRunning && lanShare.enabled) {
             LanShare.localAddresses().joinToString { "$it:${lanShare.port}" }
         } else ""
-        route.phone.detail.text = if (lan.isEmpty()) apps else "$apps\nSharing on $lan"
+        appsValue.text = if (lan.isEmpty()) apps else "$apps\nSharing on $lan"
 
         val node = if (parsedNodes.size == 1) parsedNodes[0] else parsedNodes.firstOrNull { it.tag == selectedNodeTag }
-        val (title, detail) = when {
-            isParsing && parsedNodes.isEmpty() -> "Loading servers…" to ""
-            parsedNodes.isEmpty() -> "Add a server" to "Tap to paste a share link"
-            node != null -> node.displayName to "${node.protocol}  ${node.server}:${node.port}"
-            else -> "Auto" to "Fastest of ${parsedNodes.size} servers"
+        serverValue.text = when {
+            isParsing && parsedNodes.isEmpty() -> "Loading…"
+            parsedNodes.isEmpty() -> "Add a server"
+            node != null -> node.displayName
+            else -> "Auto, fastest of ${parsedNodes.size}"
         }
-        route.server.title.text = title
-        route.server.detail.text = detail
-
-        route.internet.title.text = "Internet"
-        route.internet.detail.text =
-            if (bypassDomains.isEmpty()) "No bypass domains" else "${bypassDomains.size} bypass domains go direct"
+        bypassValue.text = if (bypassDomains.isEmpty()) "None" else "${bypassDomains.size} domains go direct"
     }
 
     private fun updateConnectButton() {
         val empty = !isRunning && !isConnecting && parsedNodes.isEmpty()
-        connectBtn.isEnabled = !(empty && isParsing)
-        connectBtn.text = when {
+        dial.isEnabled = !(empty && isParsing)
+        dial.contentDescription = when {
             isRunning -> "Disconnect"
             isConnecting -> "Cancel"
             empty && !isParsing -> "Paste a link"
             else -> "Connect"
         }
+        if (!isRunning && !isConnecting) updateStatusDetail()
     }
 
     private fun renderServers() {
@@ -745,14 +744,26 @@ class MainActivity : Activity() {
             ?.takeIf { it.isNotEmpty() }
             .also { if (it == null) Toast.makeText(this, "The clipboard is empty.", Toast.LENGTH_SHORT).show() }
 
-    /** Returns false when nothing was added. */
-    private fun pasteLinks(): Boolean {
-        val clip = clipboardText() ?: return false
-        return addLinks(clip, "The clipboard")
+    private fun pasteLinks(onFailed: () -> Unit = {}) {
+        val clip = clipboardText() ?: return onFailed()
+        summarizeAsync(clip) { if (!addLinks(clip, "The clipboard", it)) onFailed() }
     }
 
-    private fun addLinks(clip: String, source: String): Boolean {
-        if (ConfigGenerator.summarize(clip, strictTlsVerify).first.isEmpty()) {
+    /** Parses off the UI thread. The result is dropped if the screen or the profile has changed. */
+    private fun summarizeAsync(input: String, done: (List<NodeSummary>) -> Unit) {
+        val strict = strictTlsVerify
+        val profile = activeProfileId
+        workExecutor.execute {
+            val nodes = runCatching { ConfigGenerator.summarize(input, strict).first }.getOrDefault(emptyList())
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed && profile == activeProfileId) done(nodes)
+            }
+        }
+    }
+
+    /** Returns false when nothing was added. */
+    private fun addLinks(clip: String, source: String, nodes: List<NodeSummary>): Boolean {
+        if (nodes.isEmpty()) {
             val why = if (strictTlsVerify) " Strict security refuses unencrypted and unverified servers." else ""
             showMessage("$source has no usable server link.$why", isError = true)
             return false
@@ -781,9 +792,12 @@ class MainActivity : Activity() {
         val found = raw.lines().mapNotNull { line -> SHARE_LINK.find(line)?.let { line.substring(it.range.first).trim() } }
         val links = if (found.isEmpty()) raw else found.joinToString("\n")
 
-        val nodes = ConfigGenerator.summarize(links, strictTlsVerify).first
+        summarizeAsync(links) { confirmSharedLinks(links, it) }
+    }
+
+    private fun confirmSharedLinks(links: String, nodes: List<NodeSummary>) {
         if (nodes.isEmpty()) {
-            addLinks(links, "The shared text") // shows why nothing can be added
+            addLinks(links, "The shared text", nodes) // shows why nothing can be added
             return
         }
         val saved = shareInput.lines().mapTo(HashSet()) { it.trim() }
@@ -797,7 +811,7 @@ class MainActivity : Activity() {
             .setTitle("Add to “${activeProfileName()}”?")
             .setMessage("Only add servers from a source you trust.\n\n$names$more")
             .setPositiveButton("Add") { _, _ ->
-                if (addLinks(links, "The shared text")) showTab(TAB_SERVERS)
+                if (addLinks(links, "The shared text", nodes)) showTab(TAB_SERVERS)
             }
             .setNegativeButton("Cancel", null)
             .showSecure()
@@ -828,7 +842,7 @@ class MainActivity : Activity() {
                 updateConnectionUi()
             }
             parsedNodes.isEmpty() && !isParsing -> {
-                if (!pasteLinks()) editLinks()
+                pasteLinks(onFailed = ::editLinks)
             }
             else -> connect()
         }
@@ -1292,12 +1306,16 @@ class MainActivity : Activity() {
 
     // ---- Log ---------------------------------------------------------------------------------------
 
-    private fun refreshLogs() {
+    private fun refreshLogs() = workExecutor.execute {
         val file = VpnStateBridge.logFile(this)
         val stamp = if (file.exists()) (file.lastModified() xor (file.length() shl 16)) else 0L
-        if (stamp == lastLogStamp) return
+        if (stamp == lastLogStamp) return@execute
         lastLogStamp = stamp
         val lines = VpnStateBridge.readRecentLogs(this)
+        mainHandler.post { showLogs(lines) }
+    }
+
+    private fun showLogs(lines: List<String>) {
         val atEnd = !logScroll.canScrollVertically(1)
         val styled = SpannableStringBuilder()
         for (line in lines) {

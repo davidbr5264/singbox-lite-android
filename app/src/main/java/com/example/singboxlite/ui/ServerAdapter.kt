@@ -2,6 +2,7 @@ package com.example.singboxlite.ui
 
 import android.content.Context
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.view.View
 import android.view.ViewGroup
@@ -26,6 +27,8 @@ class ServerAdapter(
     private var rows: List<NodeSummary?> = emptyList() // null is the "Auto" row
     private var selected: String? = null
     private var total = 0
+    private val medium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private val regular = Typeface.create("sans-serif", Typeface.NORMAL)
 
     fun submit(nodes: List<NodeSummary>, selectedTag: String?, query: String) {
         total = nodes.size
@@ -52,14 +55,11 @@ class ServerAdapter(
         val node = rows[position]
         val active = total == 1 || node?.tag == selected
 
-        view.background = context.touchable(
-            context.rounded(if (active) R.color.tint else R.color.surface, 12, if (active) R.color.primary else null)
-        )
         view.isSelected = active
         view.setOnClickListener { if (total > 1) onSelect(node?.tag) }
-        h.dot.background = context.rounded(if (active) R.color.primary else R.color.line, 5)
+        (h.dot.background as GradientDrawable).setColor(context.getColor(if (active) R.color.live else R.color.line))
         h.name.text = node?.displayName ?: "Auto"
-        h.name.typeface = Typeface.create(if (active) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
+        h.name.typeface = if (active) medium else regular
 
         if (node == null) {
             h.detail.text = "Picks the fastest of $total servers"
@@ -95,7 +95,7 @@ class ServerAdapter(
     }
 
     private fun newRow(): View = with(context) {
-        val dot = View(this)
+        val dot = View(this).apply { background = rounded(R.color.line, 5) }
         val name = text(size = 15f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
         val detail = text(size = 12f, color = R.color.muted).apply {
             maxLines = 1
@@ -104,6 +104,7 @@ class ServerAdapter(
         val delay = button("") {}.apply { textSize = 13f }
         row().apply {
             minimumHeight = dp(64)
+            background = touchable(null)
             setPadding(dp(14), dp(6), dp(4), dp(6))
             addView(dot, LinearLayout.LayoutParams(dp(10), dp(10)))
             addView(column().apply {

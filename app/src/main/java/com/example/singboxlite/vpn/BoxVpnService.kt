@@ -1112,8 +1112,15 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun triggerNativeCrash() {}
     // libbox sends every level here, including trace, so keep only warnings and errors.
     override fun writeDebugMessage(message: String) {
-        val plain = message.replace(ansiRegex, "")
-        if (importantLevels.any(plain::startsWith)) appendLog(plain)
+        // Runs for every core message: skip the colour codes by index and allocate only for kept lines.
+        var start = 0
+        while (message.startsWith("\u001B[", start)) {
+            val end = message.indexOf('m', start)
+            if (end < 0) break
+            start = end + 1
+        }
+        if (importantLevels.none { message.startsWith(it, start) }) return
+        appendLog(message.replace(ansiRegex, ""))
     }
 
     private fun appendLog(line: String) = VpnStateBridge.appendSanitizedLog(this, line)

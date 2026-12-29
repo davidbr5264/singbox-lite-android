@@ -1,13 +1,13 @@
 <resources>
-    <color name="bg">#F3F5F8</color>
-    <color name="surface">#FFFFFF</color>
-    <color name="line">#D5DCE5</color>
-    <color name="ink">#14202E</color>
-    <color name="muted">#556577</color>
-    <color name="primary">#2457D6</color>
+    <color name="bg">#FFFFFF</color>
+    <color name="surface">#F4F4F5</color>
+    <color name="line">#E4E4E7</color>
+    <color name="ink">#111113</color>
+    <color name="muted">#66666E</color>
+    <color name="primary">#111113</color>
     <color name="on_primary">#FFFFFF</color>
-    <color name="tint">#E3EBFC</color>
-    <color name="live">#0B7A5A</color>
+    <color name="tint">#EDEDEF</color>
+    <color name="live">#0A7D55</color>
     <color name="warn">#8F5A00</color>
     <color name="error">#B3261E</color>
     <bool name="light_bars">true</bool>
