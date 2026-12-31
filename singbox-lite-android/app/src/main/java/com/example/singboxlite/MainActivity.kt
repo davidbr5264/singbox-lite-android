@@ -21,6 +21,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.Editable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -80,7 +81,7 @@ class MainActivity : Activity() {
         const val TAB_CONNECT = 0
         const val TAB_SERVERS = 1
         const val TAB_LOG = 2
-        const val TAB_SETTINGS = 3
+        const val TAB_APPS = 3
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -125,23 +126,25 @@ class MainActivity : Activity() {
     private lateinit var statusTitle: TextView
     private lateinit var statusDetail: TextView
     private lateinit var trafficView: TextView
-    private lateinit var dial: DialView
+    private lateinit var connectButton: Button
     private lateinit var serverValue: TextView
-    private lateinit var appsValue: TextView
-    private lateinit var bypassValue: TextView
+    private lateinit var routeLine: TextView
+    private lateinit var messageView: TextView
+    private lateinit var frame: FrameLayout
+    private lateinit var home: View
+    // The other screens exist only while they are shown, so these are valid only for that screen.
+    private var page: View? = null
+    private var leaveAppPicker: (() -> Unit)? = null
     private lateinit var serversSummary: TextView
     private lateinit var pingAllBtn: Button
     private lateinit var realTestBtn: Button
     private lateinit var searchInput: EditText
-    private lateinit var serverList: ListView
-    private lateinit var serversEmpty: TextView
     private lateinit var serverAdapter: ServerAdapter
+    private lateinit var serversEmpty: TextView
     private lateinit var logScroll: ScrollView
     private lateinit var logsView: TextView
+    private var settingsDialog: AlertDialog? = null
     private lateinit var settingsColumn: LinearLayout
-    private lateinit var messageView: TextView
-    private val pages = mutableListOf<View>()
-    private val navItems = mutableListOf<TextView>()
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -224,7 +227,6 @@ class MainActivity : Activity() {
         setContentView(buildRootView())
         showTab(savedInstanceState?.getInt(STATE_TAB) ?: TAB_CONNECT)
         updateProfileButton()
-        renderSettings()
         parseInBackground()
         updateConnectionUi()
 
@@ -302,11 +304,18 @@ class MainActivity : Activity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_UI_HIDDEN) cachedInstalledApps = null
+        if (level < TRIM_MEMORY_UI_HIDDEN) return
+        cachedInstalledApps = null
+        // The log is read again on return; no point holding its styled text while hidden.
+        if (currentTab == TAB_LOG) {
+            logsView.text = ""
+            lastLogStamp = -1L
+        }
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        settingsDialog?.dismiss()
         pingExecutor.shutdownNow()
         workExecutor.shutdownNow()
         super.onDestroy()
@@ -347,90 +356,105 @@ class MainActivity : Activity() {
             insets
         }
 
-        profileButton = button("") { showProfilesDialog() }.apply {
-            textSize = 20f
-            setTextColor(getColor(R.color.ink))
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        root.addView(row().apply {
-            setPadding(dp(6), dp(4), dp(6), dp(4))
-            addView(profileButton, params(width = WRAP))
-        })
-
-        val frame = FrameLayout(this)
-        pages += listOf(buildConnectPage(), buildServersPage(), buildLogPage(), buildSettingsPage())
-        pages.forEach { frame.addView(it) }
+        frame = FrameLayout(this)
+        home = buildConnectPage()
+        frame.addView(home)
         root.addView(frame, params(height = 0, weight = 1f))
 
         messageView = text(size = 13f).apply {
-            setPadding(dp(20), dp(8), dp(20), 0)
+            setPadding(dp(24), dp(8), dp(24), dp(8))
+            gravity = Gravity.CENTER
             visibility = View.GONE
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         root.addView(messageView)
-
-        root.addView(buildNavigation())
         return root
     }
 
-    private fun buildNavigation(): View = row().apply {
-        listOf("Home", "Servers", "Log", "Settings").forEachIndexed { index, name ->
-            val item = text(name, 14f, R.color.muted).apply {
-                gravity = Gravity.CENTER
-                minHeight = dp(56)
-                background = touchable(null)
-                isFocusable = true
-                setOnClickListener { showTab(index) }
-            }
-            navItems += item
-            addView(item, params(width = 0, weight = 1f))
+    private fun showTab(index: Int) {
+        leaveAppPicker?.let { leave ->
+            leaveAppPicker = null
+            cachedInstalledApps = null
+            leave()
+        }
+        page?.let(frame::removeView)
+        currentTab = index
+        page = when (index) {
+            TAB_SERVERS -> buildServersPage()
+            TAB_LOG -> buildLogPage()
+            TAB_APPS -> buildAppsPage()
+            else -> null
+        }
+        home.visibility = if (page == null) View.VISIBLE else View.GONE
+        page?.let(frame::addView)
+        mainHandler.removeCallbacks(logPollRunnable)
+        if (index == TAB_SERVERS) renderServers()
+        if (index == TAB_LOG) {
+            lastLogStamp = -1L
+            logPollRunnable.run()
         }
     }
 
-    private fun showTab(index: Int) {
-        currentTab = index
-        pages.forEachIndexed { i, page -> page.visibility = if (i == index) View.VISIBLE else View.GONE }
-        navItems.forEachIndexed { i, item ->
-            item.setTextColor(getColor(if (i == index) R.color.ink else R.color.muted))
-            item.typeface = Typeface.create(if (i == index) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
-            item.isSelected = i == index
-        }
-        renderSettings()
-        mainHandler.removeCallbacks(logPollRunnable)
-        if (index == TAB_LOG) {
-            refreshLogs()
-            mainHandler.postDelayed(logPollRunnable, LOG_POLL_MS)
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (currentTab != TAB_CONNECT) showTab(TAB_CONNECT)
+        else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
         }
     }
 
     private fun buildConnectPage(): View {
-        statusTitle = text(size = 28f, medium = true).apply {
+        profileButton = button("") { showProfilesDialog() }.apply {
+            maxLines = 1
+            maxWidth = dp(120)
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        statusTitle = text(size = 16f, medium = true).apply {
             gravity = Gravity.CENTER
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        statusDetail = text(size = 14f, color = R.color.muted).apply {
+        statusDetail = text(size = 12f, color = R.color.muted).apply {
             gravity = Gravity.CENTER
             fontFeatureSettings = "tnum"
         }
-        trafficView = text(size = 13f, color = R.color.muted).apply {
+        trafficView = text(size = 12f, color = R.color.muted).apply {
             gravity = Gravity.CENTER
             fontFeatureSettings = "tnum"
             visibility = View.INVISIBLE // keeps its space, so nothing jumps on connect
             minLines = 2
         }
-        dial = DialView(this).apply { setOnClickListener { onConnectButton() } }
-        val content = column().apply {
-            setPadding(dp(24), dp(16), dp(24), dp(8))
+        connectButton = button("Connect") { onConnectButton() }.apply { textSize = 16f }
+        routeLine = text(size = 12f, color = R.color.muted)
+        serverValue = text(size = 16f).apply {
+            minHeight = dp(40)
+            gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = touchable(null)
+            isFocusable = true
+            setOnClickListener { if (parsedNodes.isEmpty()) editLinks() else showTab(TAB_SERVERS) }
+        }
+        val card = column(16).apply {
+            background = rounded(R.color.card, 12)
+            addView(serverValue, params())
+            addView(row().apply {
+                addView(button("Paste from clipboard") { pasteLinks() }, params(width = WRAP))
+                addView(button("Edit") { editLinks() }, params(width = WRAP))
+            })
+        }
+        val content = column(24).apply {
+            addView(header("sing-box Lite", "Settings") { showSettingsDialog() }.apply {
+                addView(profileButton, 1, params(width = WRAP))
+            })
             addView(View(this@MainActivity), params(height = 0, weight = 1f))
-            addView(dial, LinearLayout.LayoutParams(dp(176), dp(176)).apply { gravity = Gravity.CENTER_HORIZONTAL })
-            addView(statusTitle, params(top = 24))
+            addView(connectButton, LinearLayout.LayoutParams(dp(176), dp(176)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+            addView(statusTitle, params(top = 20))
             addView(statusDetail, params(top = 4))
-            addView(trafficView, params(top = 12))
+            addView(trafficView, params(top = 8))
             addView(View(this@MainActivity), params(height = 0, weight = 1f))
-            serverValue = homeRow(this, "Server") { if (parsedNodes.isEmpty()) editLinks() else showTab(TAB_SERVERS) }
-            appsValue = homeRow(this, "Apps") { showAppsDialog() }
-            bypassValue = homeRow(this, "Bypass") { editBypassDomains() }
+            addView(routeLine)
+            addView(card, params(top = 4))
         }
         return ScrollView(this).apply {
             isFillViewport = true
@@ -438,18 +462,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun homeRow(parent: LinearLayout, label: String, onClick: () -> Unit): TextView {
-        val value = text(size = 15f).apply { gravity = Gravity.END }
-        parent.addView(View(this).apply { setBackgroundColor(getColor(R.color.line)) }, params(height = 1))
-        parent.addView(row().apply {
-            minimumHeight = dp(60)
-            background = touchable(null)
-            isFocusable = true
-            setOnClickListener { onClick() }
-            addView(text(label, 14f, R.color.muted), params(width = dp(72)))
-            addView(value, params(width = 0, weight = 1f))
-        }, params())
-        return value
+    private fun buildAppsPage(): View {
+        val (view, leave) = buildAppPicker(
+            perAppMode, selectedPackages, ::loadInstalledApps, { showTab(TAB_CONNECT) }, ::savePerApp
+        )
+        leaveAppPicker = leave
+        return view
     }
 
     private fun buildServersPage(): View {
@@ -469,7 +487,7 @@ class MainActivity : Activity() {
             onSelect = ::selectNode,
             onPing = ::pingNode
         )
-        serverList = ListView(this).apply {
+        val serverList = ListView(this).apply {
             adapter = serverAdapter
             divider = null
             itemsCanFocus = true
@@ -489,7 +507,8 @@ class MainActivity : Activity() {
             it.setPadding(dp(4), 0, dp(4), 0)
         }
         return column().apply {
-            setPadding(dp(16), 0, dp(16), 0)
+            setPadding(dp(24), dp(12), dp(24), 0)
+            addView(header("Servers", "Done") { showTab(TAB_CONNECT) })
             addView(row().apply {
                 addView(paste, params(width = 0, weight = 1f))
                 addView(edit, spaced())
@@ -513,8 +532,9 @@ class MainActivity : Activity() {
         }
         logScroll = ScrollView(this).apply { addView(logsView) }
         return column().apply {
+            addView(header("Log", "Done") { showTab(TAB_CONNECT) }.apply { setPadding(dp(24), dp(12), dp(24), 0) })
             addView(row().apply {
-                setPadding(dp(16), 0, dp(8), 0)
+                setPadding(dp(24), 0, dp(16), 0)
                 addView(text("Warnings and errors", 13f, R.color.muted), params(width = 0, weight = 1f))
                 addView(button("Copy") { copyLog() }, params(width = WRAP))
                 addView(button("Clear") { clearLog() }, params(width = WRAP))
@@ -523,16 +543,25 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildSettingsPage(): View {
-        settingsColumn = column().apply { setPadding(dp(16), 0, dp(16), dp(16)) }
-        return ScrollView(this).apply { addView(settingsColumn) }
+    private fun showSettingsDialog() {
+        settingsColumn = column().apply { setPadding(dp(8), 0, dp(8), 0) }
+        settingsDialog = AlertDialog.Builder(this)
+            .setTitle("Settings")
+            .setView(ScrollView(this).apply { addView(settingsColumn) })
+            .setPositiveButton("Done", null)
+            .setOnDismissListener { settingsDialog = null }
+            .showSecure()
+        renderSettings()
     }
 
     private fun renderSettings() {
-        if (currentTab != TAB_SETTINGS) return // rebuilt when the tab is opened
+        if (settingsDialog == null) return // built when the dialog opens
         settingsColumn.removeAllViews()
         section("Profile: ${activeProfileName()}")
-        setting("Apps that use the VPN", PerAppPrefs.summaryText(perAppMode, selectedPackages.size)) { showAppsDialog() }
+        setting("Per-app proxy", PerAppPrefs.summaryText(perAppMode, selectedPackages.size)) {
+            settingsDialog?.dismiss()
+            showTab(TAB_APPS)
+        }
         setting(
             "Bypass domains",
             if (bypassDomains.isEmpty()) "None" else "${bypassDomains.size} go direct"
@@ -549,7 +578,16 @@ class MainActivity : Activity() {
         setting("LAN sharing", if (lanShare.enabled) "On, port ${lanShare.port}" else "Off") {
             showLanShareDialog(lanShare, ::saveLanShare)
         }
+        setting("System kill switch", "Always-on VPN, in Android settings") {
+            runCatching { startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
+        }
+        setting("Log", "Warnings and errors") {
+            settingsDialog?.dismiss()
+            showTab(TAB_LOG)
+        }
         setting("Wipe links and logs", "Removes the links of every profile") { confirmWipe() }
+        val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
+        settingsColumn.addView(text("Version $version", 12f, R.color.muted).apply { setPadding(dp(16), dp(8), 0, 0) })
     }
 
     private fun section(title: String) {
@@ -566,7 +604,7 @@ class MainActivity : Activity() {
     private fun setting(title: String, summary: String, checked: Boolean? = null, onClick: () -> Unit) {
         val item = row().apply {
             minimumHeight = dp(68)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
             background = touchable(null)
             isFocusable = true
             setOnClickListener { onClick() }
@@ -606,14 +644,6 @@ class MainActivity : Activity() {
             isConnecting -> "Connecting…"
             else -> "Not connected"
         }
-        statusTitle.setTextColor(getColor(if (isRunning) R.color.live else R.color.ink))
-        dial.setState(
-            when {
-                isRunning -> LinkState.LIVE
-                isConnecting -> LinkState.CONNECTING
-                else -> LinkState.OFF
-            }
-        )
         if (!isRunning) trafficView.visibility = View.INVISIBLE
         updateStatusDetail()
         updateRoute()
@@ -631,46 +661,47 @@ class MainActivity : Activity() {
             isRunning -> "Traffic goes through your server"
             isConnecting -> "Setting up the tunnel"
             parsedNodes.isEmpty() && !isParsing -> "Tap the button to paste a share link"
-            else -> "Tap the button to connect"
+            else -> ""
         }
     }
 
     private fun updateRoute() {
-        val apps = when (perAppMode) {
-            PerAppMode.ALL -> "All apps"
-            PerAppMode.INCLUDE -> "${selectedPackages.size} chosen apps"
-            PerAppMode.EXCLUDE -> "All except ${selectedPackages.size}"
+        val route = mutableListOf<String>()
+        when (perAppMode) {
+            PerAppMode.ALL -> {}
+            PerAppMode.INCLUDE -> route += "Per-app: only ${selectedPackages.size} chosen apps"
+            PerAppMode.EXCLUDE -> route += "Per-app: all except ${selectedPackages.size}"
         }
-        val lan = if (isRunning && lanShare.enabled) {
-            LanShare.localAddresses().joinToString { "$it:${lanShare.port}" }
-        } else ""
-        appsValue.text = if (lan.isEmpty()) apps else "$apps\nSharing on $lan"
+        if (bypassDomains.isNotEmpty()) route += "${bypassDomains.size} domains go direct"
+        if (isRunning && lanShare.enabled) {
+            val lan = LanShare.localAddresses().joinToString { "$it:${lanShare.port}" }
+            if (lan.isNotEmpty()) route += "Sharing on $lan"
+        }
+        routeLine.text = route.joinToString("\n")
+        routeLine.visibility = if (route.isEmpty()) View.GONE else View.VISIBLE
 
         val node = if (parsedNodes.size == 1) parsedNodes[0] else parsedNodes.firstOrNull { it.tag == selectedNodeTag }
         serverValue.text = when {
             isParsing && parsedNodes.isEmpty() -> "Loading…"
-            parsedNodes.isEmpty() -> "Add a server"
-            node != null -> node.displayName
-            else -> "Auto, fastest of ${parsedNodes.size}"
+            parsedNodes.isEmpty() -> "No node"
+            node != null -> "${node.protocol} · ${node.displayName}  ›"
+            else -> "Auto · fastest of ${parsedNodes.size}  ›"
         }
-        bypassValue.text = if (bypassDomains.isEmpty()) "None" else "${bypassDomains.size} domains go direct"
     }
 
     private fun updateConnectButton() {
-        val empty = !isRunning && !isConnecting && parsedNodes.isEmpty()
-        dial.isEnabled = !(empty && isParsing)
-        dial.contentDescription = when {
-            isRunning -> "Disconnect"
-            isConnecting -> "Cancel"
-            empty && !isParsing -> "Paste a link"
-            else -> "Connect"
-        }
-        if (!isRunning && !isConnecting) updateStatusDetail()
+        val active = isRunning || isConnecting
+        connectButton.isEnabled = active || parsedNodes.isNotEmpty() || !isParsing
+        connectButton.text = if (active) "Disconnect" else "Connect"
+        connectButton.setTextColor(getColor(if (isRunning) R.color.on_primary else R.color.on_tint))
+        connectButton.background = touchable(rounded(if (isRunning) R.color.primary else R.color.tint, 88), 88)
+        if (!active) updateStatusDetail()
     }
 
     private fun renderServers() {
         mainHandler.removeCallbacks(redrawServers)
         redrawQueued = false
+        if (currentTab != TAB_SERVERS) return
         val many = parsedNodes.size > SEARCH_THRESHOLD
         searchInput.visibility = if (many) View.VISIBLE else View.GONE
         serverAdapter.submit(parsedNodes, selectedNodeTag, if (many) searchInput.text.toString() else "")
@@ -1150,7 +1181,6 @@ class MainActivity : Activity() {
         realMap.clear()
         parsedNodes = emptyList() // the old profile's servers must not stay selectable
         skippedLinks = 0
-        searchInput.setText("")
         updateProfileButton()
         renderSettings()
         parseInBackground()
@@ -1189,7 +1219,7 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun showAppsDialog() = showAppPicker(perAppMode, selectedPackages, ::loadInstalledApps) { mode, packages ->
+    private fun savePerApp(mode: PerAppMode, packages: Set<String>) {
         perAppMode = mode
         selectedPackages = packages
         PerAppPrefs.saveSettings(this, mode, packages)
@@ -1306,16 +1336,19 @@ class MainActivity : Activity() {
 
     // ---- Log ---------------------------------------------------------------------------------------
 
-    private fun refreshLogs() = workExecutor.execute {
+    private fun refreshLogs() {
+        if (currentTab == TAB_LOG) workExecutor.execute {
         val file = VpnStateBridge.logFile(this)
         val stamp = if (file.exists()) (file.lastModified() xor (file.length() shl 16)) else 0L
         if (stamp == lastLogStamp) return@execute
         lastLogStamp = stamp
         val lines = VpnStateBridge.readRecentLogs(this)
         mainHandler.post { showLogs(lines) }
+        }
     }
 
     private fun showLogs(lines: List<String>) {
+        if (currentTab != TAB_LOG) return
         val atEnd = !logScroll.canScrollVertically(1)
         val styled = SpannableStringBuilder()
         for (line in lines) {

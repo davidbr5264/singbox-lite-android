@@ -57,7 +57,7 @@ class ServerAdapter(
 
         view.isSelected = active
         view.setOnClickListener { if (total > 1) onSelect(node?.tag) }
-        (h.dot.background as GradientDrawable).setColor(context.getColor(if (active) R.color.live else R.color.line))
+        (h.dot.background as GradientDrawable).setColor(context.getColor(if (active) R.color.primary else R.color.line))
         h.name.text = node?.displayName ?: "Auto"
         h.name.typeface = if (active) medium else regular
 

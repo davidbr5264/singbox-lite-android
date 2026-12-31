@@ -1,3 +1,4 @@
 <resources>
     <style name="BaseTheme" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="BaseDialog" parent="android:Theme.Material.Light.Dialog.Alert" />
 </resources>

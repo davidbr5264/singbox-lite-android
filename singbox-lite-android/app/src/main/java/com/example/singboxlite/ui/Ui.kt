@@ -58,17 +58,17 @@ fun Context.button(label: String, kind: ButtonKind = ButtonKind.TEXT, onClick: (
     minHeight = dp(48)
     minimumHeight = dp(48)
     setPadding(dp(14), 0, dp(14), 0)
-    val fg = getColor(if (kind == ButtonKind.FILLED) R.color.on_primary else R.color.primary)
+    val fg = getColor(if (kind == ButtonKind.FILLED) R.color.on_primary else if (kind == ButtonKind.TONAL) R.color.on_tint else R.color.primary)
     setTextColor(ColorStateList(
         arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
         intArrayOf(getColor(R.color.muted), fg)
     ))
     val fill = when (kind) {
-        ButtonKind.FILLED -> rounded(R.color.primary, 16)
-        ButtonKind.TONAL -> rounded(R.color.tint, 16)
+        ButtonKind.FILLED -> rounded(R.color.primary, 24)
+        ButtonKind.TONAL -> rounded(R.color.tint, 24)
         ButtonKind.TEXT -> null
     }
-    background = touchable(fill, 16)
+    background = touchable(fill, 24)
     setOnClickListener { onClick() }
 }
 
@@ -89,7 +89,7 @@ fun Context.field(value: String, hintText: String, lines: Int = 1) = EditText(th
     // Links, domains and passwords must not end up in the keyboard's learned words or in autofill.
     imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
     importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
-    background = rounded(R.color.bg, 10, R.color.line)
+    background = rounded(R.color.bg, 4, R.color.outline)
     setPadding(dp(12), dp(12), dp(12), dp(12))
 }
 
@@ -102,6 +102,14 @@ fun Context.row() = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL
 
 fun Context.params(width: Int = MATCH, height: Int = WRAP, weight: Float = 0f, top: Int = 0) =
     LinearLayout.LayoutParams(width, height, weight).apply { topMargin = dp(top) }
+
+/** Title on the left and one text action on the right, like every xraylite screen. */
+fun Context.header(title: String, action: String, onClick: () -> Unit) = row().apply {
+    addView(text(title, 22f).apply {
+        if (android.os.Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+    }, params(width = 0, weight = 1f))
+    addView(button(action, onClick = onClick), params(width = WRAP))
+}
 
 /**
  * A dialog has its own window, which does not inherit the Activity's FLAG_SECURE. Every dialog goes

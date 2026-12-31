@@ -127,6 +127,6 @@ class TrafficMonitor(private val onSample: (Traffic) -> Unit) {
     }
 
     private companion object {
-        const val INTERVAL_SECONDS = 2L
+        const val INTERVAL_SECONDS = 4L
     }
 }

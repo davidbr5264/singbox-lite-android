@@ -142,7 +142,7 @@ object ConfigGenerator {
                         put("tag", "auto")
                         put("outbounds", JSONArray().apply { nodeTags.forEach { put(it) } })
                         put("url", "https://cp.cloudflare.com/generate_204")
-                        put("interval", "10m")
+                        put("interval", "15m")
                         put("idle_timeout", "30m")
                         put("tolerance", 50)
                         put("interrupt_exist_connections", false)

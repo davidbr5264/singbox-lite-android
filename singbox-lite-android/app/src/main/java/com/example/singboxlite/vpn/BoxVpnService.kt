@@ -542,7 +542,13 @@ class BoxVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_SCREEN_OFF) {
                     if (coreExecutor.isShutdown) return
                     coreExecutor.execute {
-                        if (commandServer != null && screenOn()) trafficMonitor.start() else trafficMonitor.stop()
+                        if (commandServer != null && screenOn()) {
+                            trafficMonitor.start()
+                        } else {
+                            trafficMonitor.stop()
+                            // Hand buffers left over from screen-on traffic back to Android.
+                            if (commandServer != null) Libbox.releaseMemory()
+                        }
                     }
                     return
                 }

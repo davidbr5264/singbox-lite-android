@@ -1,7 +1,6 @@
 package com.example.singboxlite.ui
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
@@ -11,17 +10,22 @@ import android.widget.CheckBox
 import android.widget.ListView
 import android.widget.RadioButton
 import android.widget.RadioGroup
+import android.widget.TextView
 import com.example.singboxlite.R
 import com.example.singboxlite.config.InstalledAppInfo
 import com.example.singboxlite.config.PerAppMode
 
-/** Chooses which apps use the VPN. [loadApps] delivers the app list on the main thread, now or later. */
-fun Activity.showAppPicker(
+/**
+ * Chooses which apps use the VPN. [loadApps] delivers the app list on the main thread, now or later.
+ * Returns the screen and a function to call when it is left, which saves only if something changed.
+ */
+fun Activity.buildAppPicker(
     mode: PerAppMode,
     selected: Set<String>,
     loadApps: ((List<InstalledAppInfo>) -> Unit) -> Unit,
+    onDone: () -> Unit,
     onSave: (PerAppMode, Set<String>) -> Unit
-) {
+): Pair<View, () -> Unit> {
     var draftMode = mode
     val draft = selected.toMutableSet()
     var query = ""
@@ -38,25 +42,29 @@ fun Activity.showAppPicker(
         clear.text = "Clear (${draft.size})"
     }
 
+    class Row(val label: TextView, val pkg: TextView, val box: CheckBox)
+
     val adapter = object : BaseAdapter() {
         override fun getCount() = shown.size
         override fun getItem(position: Int) = shown[position]
         override fun getItemId(position: Int) = position.toLong()
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val box = convertView as? CheckBox ?: CheckBox(this@showAppPicker).apply {
-                textSize = 14f
-                setTextColor(getColor(R.color.ink))
-                setPadding(dp(8), dp(8), 0, dp(8))
+            val view = convertView ?: row().apply {
+                val label = text(size = 16f)
+                val pkg = text(size = 12f, color = R.color.muted)
+                val box = CheckBox(context).apply { isClickable = false; isFocusable = false }
+                addView(column().apply { addView(label); addView(pkg) }, params(width = 0, weight = 1f))
+                addView(box)
+                setPadding(0, dp(8), 0, dp(8))
+                tag = Row(label, pkg, box)
             }
             val app = shown[position]
-            box.setOnCheckedChangeListener(null) // a reused row still holds the previous app's listener
-            box.text = "${app.label}\n${app.packageName}"
-            box.isChecked = app.packageName in draft
-            box.setOnCheckedChangeListener { _, checked ->
-                if (checked) draft.add(app.packageName) else draft.remove(app.packageName)
-                updateCount()
-            }
-            return box
+            val holder = view.tag as Row
+            holder.label.text = app.label
+            holder.pkg.text = app.packageName
+            holder.box.isChecked = app.packageName in draft
+            view.contentDescription = "${app.label}, ${if (holder.box.isChecked) "checked" else "not checked"}"
+            return view
         }
     }
 
@@ -116,24 +124,26 @@ fun Activity.showAppPicker(
     filters.addView(ListView(this).apply {
         this.adapter = adapter
         divider = null
-    }, params(height = minOf(dp(320), resources.displayMetrics.heightPixels * 2 / 5)))
+        setOnItemClickListener { _, _, position, _ ->
+            val name = shown[position].packageName
+            if (!draft.remove(name)) draft.add(name)
+            updateCount()
+            adapter.notifyDataSetChanged()
+        }
+    }, params(height = 0, weight = 1f))
 
-    val content = column().apply {
-        setPadding(dp(20), dp(8), dp(20), 0)
+    val screen = column().apply {
+        setPadding(dp(24), dp(12), dp(24), 0)
+        addView(header("Per-app proxy", "Done", onDone))
         addView(modes)
         addView(description, params(top = 4))
-        addView(filters, params(top = 8))
+        addView(filters, params(height = 0, top = 8, weight = 1f))
     }
 
     render()
-    val dialog = AlertDialog.Builder(this)
-        .setTitle("Apps that use the VPN")
-        .setView(content)
-        .setNegativeButton("Cancel", null)
-        .setPositiveButton("Save") { _, _ -> onSave(draftMode, draft.toSet()) }
-        .showSecure()
     loadApps { apps ->
         allApps = apps
-        if (dialog.isShowing) render()
+        if (screen.isAttachedToWindow) render()
     }
+    return screen to { if (draftMode != mode || draft != selected) onSave(draftMode, draft.toSet()) }
 }

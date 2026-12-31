@@ -6,3 +6,8 @@ import "runtime/debug"
 func init() {
 	debug.SetGCPercent(50)
 }
+
+// ReleaseMemory collects garbage and returns free heap pages to Android (screen off).
+func ReleaseMemory() {
+	debug.FreeOSMemory()
+}
