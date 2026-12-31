@@ -10,7 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.net.ConnectivityManager
 import android.net.Network
@@ -77,11 +76,11 @@ class MainActivity : Activity() {
         const val SEARCH_THRESHOLD = 8
         const val MAX_SHARED_CHARS = 100_000
         val SHARE_LINK = Regex("""(?i)(?<![a-z0-9+.-])(vless|hy2|hysteria2|tuic|trojan|ss|anytls)://\S""")
-        const val STATE_TAB = "tab"
-        const val TAB_CONNECT = 0
-        const val TAB_SERVERS = 1
-        const val TAB_LOG = 2
-        const val TAB_APPS = 3
+        const val STATE_SCREEN = "screen"
+        const val SCREEN_HOME = 0
+        const val SCREEN_SERVERS = 1
+        const val SCREEN_LOG = 2
+        const val SCREEN_APPS = 3
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -118,7 +117,7 @@ class MainActivity : Activity() {
     private var pendingPings = 0
     private var isRealTesting = false
     private var realTestStartedAt = 0L
-    private var currentTab = TAB_CONNECT
+    private var currentScreen = SCREEN_HOME
     @Volatile private var lastLogStamp = -1L
     private var autoPermissionView: TextView? = null
 
@@ -133,7 +132,7 @@ class MainActivity : Activity() {
     private lateinit var frame: FrameLayout
     private lateinit var home: View
     // The other screens exist only while they are shown, so these are valid only for that screen.
-    private var page: View? = null
+    private var screen: View? = null
     private var leaveAppPicker: (() -> Unit)? = null
     private lateinit var serversSummary: TextView
     private lateinit var pingAllBtn: Button
@@ -156,7 +155,7 @@ class MainActivity : Activity() {
 
     private val logPollRunnable = object : Runnable {
         override fun run() {
-            if (!isResumed || currentTab != TAB_LOG) return
+            if (!isResumed || currentScreen != SCREEN_LOG) return
             refreshLogs()
             mainHandler.postDelayed(this, LOG_POLL_MS)
         }
@@ -198,7 +197,7 @@ class MainActivity : Activity() {
             }
             updateConnectionUi()
             renderServers()
-            if (currentTab == TAB_LOG) refreshLogs()
+            if (currentScreen == SCREEN_LOG) refreshLogs()
         }
     }
 
@@ -225,7 +224,7 @@ class MainActivity : Activity() {
         isRunning = VpnStateBridge.isRunning(this)
 
         setContentView(buildRootView())
-        showTab(savedInstanceState?.getInt(STATE_TAB) ?: TAB_CONNECT)
+        showScreen(savedInstanceState?.getInt(STATE_SCREEN) ?: SCREEN_HOME)
         updateProfileButton()
         parseInBackground()
         updateConnectionUi()
@@ -253,7 +252,7 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putInt(STATE_TAB, currentTab)
+        outState.putInt(STATE_SCREEN, currentScreen)
     }
 
     override fun onStart() {
@@ -285,7 +284,7 @@ class MainActivity : Activity() {
         if (!isRunning) realMap.clear() // the tunnel may have gone away while this screen was stopped
         renderServers()
         if (isRealTesting) applyRealResult() // the answer may have arrived while the app was in the background
-        if (currentTab == TAB_LOG) logPollRunnable.run()
+        if (currentScreen == SCREEN_LOG) logPollRunnable.run()
     }
 
     override fun onPause() {
@@ -307,7 +306,7 @@ class MainActivity : Activity() {
         if (level < TRIM_MEMORY_UI_HIDDEN) return
         cachedInstalledApps = null
         // The log is read again on return; no point holding its styled text while hidden.
-        if (currentTab == TAB_LOG) {
+        if (currentScreen == SCREEN_LOG) {
             logsView.text = ""
             lastLogStamp = -1L
         }
@@ -357,7 +356,7 @@ class MainActivity : Activity() {
         }
 
         frame = FrameLayout(this)
-        home = buildConnectPage()
+        home = buildHomeScreen()
         frame.addView(home)
         root.addView(frame, params(height = 0, weight = 1f))
 
@@ -371,25 +370,25 @@ class MainActivity : Activity() {
         return root
     }
 
-    private fun showTab(index: Int) {
+    private fun showScreen(index: Int) {
         leaveAppPicker?.let { leave ->
             leaveAppPicker = null
             cachedInstalledApps = null
             leave()
         }
-        page?.let(frame::removeView)
-        currentTab = index
-        page = when (index) {
-            TAB_SERVERS -> buildServersPage()
-            TAB_LOG -> buildLogPage()
-            TAB_APPS -> buildAppsPage()
+        screen?.let(frame::removeView)
+        currentScreen = index
+        screen = when (index) {
+            SCREEN_SERVERS -> buildServersScreen()
+            SCREEN_LOG -> buildLogScreen()
+            SCREEN_APPS -> buildAppsScreen()
             else -> null
         }
-        home.visibility = if (page == null) View.VISIBLE else View.GONE
-        page?.let(frame::addView)
+        home.visibility = if (screen == null) View.VISIBLE else View.GONE
+        screen?.let(frame::addView)
         mainHandler.removeCallbacks(logPollRunnable)
-        if (index == TAB_SERVERS) renderServers()
-        if (index == TAB_LOG) {
+        if (index == SCREEN_SERVERS) renderServers()
+        if (index == SCREEN_LOG) {
             lastLogStamp = -1L
             logPollRunnable.run()
         }
@@ -397,14 +396,14 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (currentTab != TAB_CONNECT) showTab(TAB_CONNECT)
+        if (currentScreen != SCREEN_HOME) showScreen(SCREEN_HOME)
         else {
             @Suppress("DEPRECATION")
             super.onBackPressed()
         }
     }
 
-    private fun buildConnectPage(): View {
+    private fun buildHomeScreen(): View {
         profileButton = button("") { showProfilesDialog() }.apply {
             maxLines = 1
             maxWidth = dp(120)
@@ -433,7 +432,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
             background = touchable(null)
             isFocusable = true
-            setOnClickListener { if (parsedNodes.isEmpty()) editLinks() else showTab(TAB_SERVERS) }
+            setOnClickListener { if (parsedNodes.isEmpty()) editLinks() else showScreen(SCREEN_SERVERS) }
         }
         val card = column(16).apply {
             background = rounded(R.color.card, 12)
@@ -462,15 +461,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildAppsPage(): View {
+    private fun buildAppsScreen(): View {
         val (view, leave) = buildAppPicker(
-            perAppMode, selectedPackages, ::loadInstalledApps, { showTab(TAB_CONNECT) }, ::savePerApp
+            perAppMode, selectedPackages, ::loadInstalledApps, { showScreen(SCREEN_HOME) }, ::savePerApp
         )
         leaveAppPicker = leave
         return view
     }
 
-    private fun buildServersPage(): View {
+    private fun buildServersScreen(): View {
         serversSummary = text(size = 13f, color = R.color.muted)
         pingAllBtn = button("Ping all", ButtonKind.TEXT) { pingAllNodes() }
         realTestBtn = button("Real test", ButtonKind.TEXT) { runRealTest() }
@@ -508,7 +507,7 @@ class MainActivity : Activity() {
         }
         return column().apply {
             setPadding(dp(24), dp(12), dp(24), 0)
-            addView(header("Servers", "Done") { showTab(TAB_CONNECT) })
+            addView(header("Servers", "Done") { showScreen(SCREEN_HOME) })
             addView(row().apply {
                 addView(paste, params(width = 0, weight = 1f))
                 addView(edit, spaced())
@@ -524,7 +523,7 @@ class MainActivity : Activity() {
 
     private fun spaced() = params(width = 0, weight = 1f).apply { marginStart = dp(6) }
 
-    private fun buildLogPage(): View {
+    private fun buildLogScreen(): View {
         logsView = text(size = 12f, color = R.color.muted).apply {
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
@@ -532,7 +531,7 @@ class MainActivity : Activity() {
         }
         logScroll = ScrollView(this).apply { addView(logsView) }
         return column().apply {
-            addView(header("Log", "Done") { showTab(TAB_CONNECT) }.apply { setPadding(dp(24), dp(12), dp(24), 0) })
+            addView(header("Log", "Done") { showScreen(SCREEN_HOME) }.apply { setPadding(dp(24), dp(12), dp(24), 0) })
             addView(row().apply {
                 setPadding(dp(24), 0, dp(16), 0)
                 addView(text("Warnings and errors", 13f, R.color.muted), params(width = 0, weight = 1f))
@@ -560,7 +559,7 @@ class MainActivity : Activity() {
         section("Profile: ${activeProfileName()}")
         setting("Per-app proxy", PerAppPrefs.summaryText(perAppMode, selectedPackages.size)) {
             settingsDialog?.dismiss()
-            showTab(TAB_APPS)
+            showScreen(SCREEN_APPS)
         }
         setting(
             "Bypass domains",
@@ -583,7 +582,7 @@ class MainActivity : Activity() {
         }
         setting("Log", "Warnings and errors") {
             settingsDialog?.dismiss()
-            showTab(TAB_LOG)
+            showScreen(SCREEN_LOG)
         }
         setting("Wipe links and logs", "Removes the links of every profile") { confirmWipe() }
         val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
@@ -701,7 +700,7 @@ class MainActivity : Activity() {
     private fun renderServers() {
         mainHandler.removeCallbacks(redrawServers)
         redrawQueued = false
-        if (currentTab != TAB_SERVERS) return
+        if (currentScreen != SCREEN_SERVERS) return
         val many = parsedNodes.size > SEARCH_THRESHOLD
         searchInput.visibility = if (many) View.VISIBLE else View.GONE
         serverAdapter.submit(parsedNodes, selectedNodeTag, if (many) searchInput.text.toString() else "")
@@ -842,7 +841,7 @@ class MainActivity : Activity() {
             .setTitle("Add to “${activeProfileName()}”?")
             .setMessage("Only add servers from a source you trust.\n\n$names$more")
             .setPositiveButton("Add") { _, _ ->
-                if (addLinks(links, "The shared text", nodes)) showTab(TAB_SERVERS)
+                if (addLinks(links, "The shared text", nodes)) showScreen(SCREEN_SERVERS)
             }
             .setNegativeButton("Cancel", null)
             .showSecure()
@@ -1223,7 +1222,6 @@ class MainActivity : Activity() {
         perAppMode = mode
         selectedPackages = packages
         PerAppPrefs.saveSettings(this, mode, packages)
-        renderSettings()
         updateRoute()
         if ((isRunning || isConnecting) && parsedNodes.isNotEmpty()) {
             // A reload opens a new TUN before the old one is closed, so nothing goes out directly
@@ -1337,7 +1335,7 @@ class MainActivity : Activity() {
     // ---- Log ---------------------------------------------------------------------------------------
 
     private fun refreshLogs() {
-        if (currentTab == TAB_LOG) workExecutor.execute {
+        if (currentScreen == SCREEN_LOG) workExecutor.execute {
         val file = VpnStateBridge.logFile(this)
         val stamp = if (file.exists()) (file.lastModified() xor (file.length() shl 16)) else 0L
         if (stamp == lastLogStamp) return@execute
@@ -1348,7 +1346,7 @@ class MainActivity : Activity() {
     }
 
     private fun showLogs(lines: List<String>) {
-        if (currentTab != TAB_LOG) return
+        if (currentScreen != SCREEN_LOG) return
         val atEnd = !logScroll.canScrollVertically(1)
         val styled = SpannableStringBuilder()
         for (line in lines) {

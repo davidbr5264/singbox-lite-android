@@ -450,8 +450,6 @@ object SecureStorage {
         }
     }
 
-    fun getLanShare(context: Context): LanShare = withStateLock(context) { obj -> readLanShare(obj) }
-
     fun setLanShare(context: Context, share: LanShare) {
         val password = Base64.encodeToString(encryptBytes(share.password.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
         updateState(context) { obj ->
@@ -534,19 +532,11 @@ object SecureStorage {
         }
     }
 
-    fun getSelectedNodeTag(context: Context): String? = withStateLock(context) { obj ->
-        activeProfile(obj)?.let(::readSelectedNode)
-    }
-
     fun setSelectedNodeTag(context: Context, tag: String?) {
         updateState(context) { obj ->
             val profile = activeProfile(obj)
             if (tag.isNullOrBlank()) profile?.remove(PROFILE_SELECTED) else profile?.put(PROFILE_SELECTED, tag)
         }
-    }
-
-    fun isStrictTlsVerify(context: Context): Boolean = withStateLock(context) { obj ->
-        activeProfile(obj)?.optBoolean(PROFILE_STRICT_TLS, true) ?: true
     }
 
     fun setStrictTlsVerify(context: Context, enabled: Boolean) {
@@ -555,22 +545,10 @@ object SecureStorage {
         }
     }
 
-    fun getBypassDomains(context: Context): List<String> = withStateLock(context) { obj ->
-        activeProfile(obj)?.let { readStringList(it, PROFILE_BYPASS_DOMAINS) }.orEmpty()
-    }
-
     fun setBypassDomains(context: Context, domains: List<String>) {
         updateState(context) { obj ->
             activeProfile(obj)?.put(PROFILE_BYPASS_DOMAINS, JSONArray().apply { domains.forEach { put(it) } })
         }
-    }
-
-    internal fun getPerAppModeName(context: Context): String? = withStateLock(context) { obj ->
-        activeProfile(obj)?.optString(PROFILE_PER_APP_MODE, "")?.takeIf { it.isNotBlank() }
-    }
-
-    internal fun getPerAppPackageSet(context: Context): Set<String> = withStateLock(context) { obj ->
-        activeProfile(obj)?.let(::readPerAppPackages).orEmpty()
     }
 
     internal fun savePerAppSettings(context: Context, modeName: String, packages: Set<String>) {

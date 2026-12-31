@@ -26,12 +26,6 @@ data class InstalledAppInfo(
 }
 
 object PerAppPrefs {
-    fun getMode(context: Context): PerAppMode =
-        PerAppMode.fromName(SecureStorage.getPerAppModeName(context))
-
-    fun getSelectedPackages(context: Context): Set<String> =
-        SecureStorage.getPerAppPackageSet(context)
-
     fun saveSettings(context: Context, mode: PerAppMode, packages: Set<String>) {
         SecureStorage.savePerAppSettings(context, mode.name, packages)
     }
