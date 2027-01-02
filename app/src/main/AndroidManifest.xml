@@ -45,12 +45,6 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="vless" />
-                <data android:scheme="hy2" />
-                <data android:scheme="hysteria2" />
-                <data android:scheme="tuic" />
-                <data android:scheme="trojan" />
-                <data android:scheme="ss" />
-                <data android:scheme="anytls" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

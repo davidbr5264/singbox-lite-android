@@ -24,7 +24,7 @@ private fun Activity.form() = column().apply { setPadding(dp(20), dp(8), dp(20),
 
 /** The raw share links. Nothing changes until Save, so clearing the box by mistake is harmless. */
 fun Activity.showLinksDialog(current: String, clipboard: () -> String?, onSave: (String) -> Unit) {
-    val input = field(current, "vless://…, hy2://…, or a Base64 subscription", lines = 8).apply { textSize = 12f }
+    val input = field(current, "vless://… (Reality + Vision), or a Base64 subscription", lines = 8).apply { textSize = 12f }
     val content = form().apply {
         addView(input)
         addView(row().apply {

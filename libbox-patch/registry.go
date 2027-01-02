@@ -1,4 +1,4 @@
-// Replaces sing-box's include/registry.go. Registers only what ConfigGenerator.kt can emit, so the
+// Replaces sing-box's include/registry.go. Registers only what ConfigGenerator.kt can emit (VLESS), so the
 // linker drops every other protocol. A new protocol in the app must be registered here too.
 package include
 
@@ -14,14 +14,9 @@ import (
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport"
 	"github.com/sagernet/sing-box/dns/transport/local"
-	"github.com/sagernet/sing-box/protocol/anytls"
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing-box/protocol/group"
-	"github.com/sagernet/sing-box/protocol/hysteria2"
 	"github.com/sagernet/sing-box/protocol/mixed"
-	"github.com/sagernet/sing-box/protocol/shadowsocks"
-	"github.com/sagernet/sing-box/protocol/trojan"
-	"github.com/sagernet/sing-box/protocol/tuic"
 	"github.com/sagernet/sing-box/protocol/tun"
 	"github.com/sagernet/sing-box/protocol/vless"
 )
@@ -43,11 +38,6 @@ func OutboundRegistry() *outbound.Registry {
 	group.RegisterSelector(registry)
 	group.RegisterURLTest(registry)
 	vless.RegisterOutbound(registry)
-	trojan.RegisterOutbound(registry)
-	shadowsocks.RegisterOutbound(registry)
-	anytls.RegisterOutbound(registry)
-	hysteria2.RegisterOutbound(registry)
-	tuic.RegisterOutbound(registry)
 	return registry
 }
 

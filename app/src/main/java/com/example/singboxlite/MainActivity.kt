@@ -887,7 +887,7 @@ class MainActivity : Activity() {
             applyParsed(nodes, skipped)
         }
         if (parsedNodes.isEmpty()) {
-            showMessage("No valid vless, hy2, tuic, trojan, ss or anytls links found.", isError = true)
+            showMessage("No valid VLESS Reality Vision links found.", isError = true)
             return
         }
         val permission = VpnService.prepare(this)

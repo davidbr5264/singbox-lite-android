@@ -97,6 +97,12 @@ jobs:
           # warnings and errors to the app. The grep fails the build if upstream moved that line.
           cp "$GITHUB_WORKSPACE/libbox-patch/registry.go" include/registry.go
           cp "$GITHUB_WORKSPACE/libbox-patch/tuning.go" experimental/libbox/zz_tuning.go
+          # Size: leave out what Reality + Vision over TCP never uses. A renamed upstream file stops the build.
+          test -f transport/v2ray/transport.go && test -f common/mux/client.go
+          cp "$GITHUB_WORKSPACE/libbox-patch/v2ray.go" transport/v2ray/transport.go
+          cp "$GITHUB_WORKSPACE/libbox-patch/mux.go" common/mux/client.go
+          rm include/quic.go include/quic_stub.go
+          rm experimental/libbox/{fdroid.go,fdroid_mirrors.go,pprof.go}
           sed -i 's/^\tif s\.debug {$/\tif s.debug \&\& level <= log.LevelWarn {/' daemon/started_service.go
           grep -q 's.debug && level <= log.LevelWarn' daemon/started_service.go
           VERSION="${LATEST_TAG#v}"
@@ -105,7 +111,7 @@ jobs:
           export PATH="$(go env GOPATH)/bin:$PATH"
           gomobile init
           mkdir -p "${{ github.workspace }}/app/libs"
-          gomobile bind -v             -androidapi 26             -javapkg=io.nekohasekai             -target=android/arm,android/arm64             -trimpath             -ldflags="-X github.com/sagernet/sing-box/constant.Version=$VERSION -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="             -tags="with_quic,with_utls,with_low_memory,badlinkname,tfogo_checklinkname0"             -o "${{ github.workspace }}/app/libs/libbox.aar"             ./experimental/libbox
+          gomobile bind -v             -androidapi 26             -javapkg=io.nekohasekai             -target=android/arm,android/arm64             -trimpath             -ldflags="-X github.com/sagernet/sing-box/constant.Version=$VERSION -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="             -tags="with_utls,with_low_memory,badlinkname,tfogo_checklinkname0,grpcnotrace"             -o "${{ github.workspace }}/app/libs/libbox.aar"             ./experimental/libbox
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -125,11 +131,18 @@ jobs:
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
           KEYSTORE_FILE="$RUNNER_TEMP/release.p12" gradle assembleRelease
-          rm -f "$RUNNER_TEMP/release.p12"
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
           for apk in app/build/outputs/apk/release/*-release.apk; do
+            # Recompress with Zopfli, which breaks the signature, then sign again with the same key.
+            "$TOOLS/zipalign" -f -z 4 "$apk" "$RUNNER_TEMP/small.apk"
+            "$TOOLS/apksigner" sign --ks "$RUNNER_TEMP/release.p12" --ks-key-alias singbox \
+              --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD \
+              --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false \
+              --v4-signing-enabled false --out "$apk" "$RUNNER_TEMP/small.apk"
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk" | head -n 3
             ls -l "$apk"
           done
+          rm -f "$RUNNER_TEMP/release.p12" "$RUNNER_TEMP/small.apk"
 
       - name: Upload armeabi-v7a APK
         uses: actions/upload-artifact@v4
